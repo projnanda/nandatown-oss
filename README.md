@@ -23,6 +23,7 @@ See every coding agent your team runs and what it costs. Route it to the models 
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
 - [Coding agents](#coding-agents)
+- [Connect an existing A2A agent](#connect-an-existing-a2a-agent)
 - [Deploy your own agents](#deploy-your-own-agents)
 - [Troubleshooting](#troubleshooting)
 - [Community](#community)
@@ -152,8 +153,9 @@ flowchart LR
     OTEL --> LOKI
 ```
 
-Agents never receive a direct public request, and they call the LLM Router and MCP Gateway instead
-of holding real API keys or tool credentials.
+Town-hosted agents do not receive direct public requests; they can use the LLM Router and MCP
+Gateway without holding provider credentials. An independently hosted agent has its own endpoint
+and keeps control of its model and tool connections.
 
 ## Quick start
 
@@ -291,6 +293,15 @@ nasiko connect claude --config my-openai
 it. The key stays encrypted on the server; the harness only gets a short-lived token. Settings are
 per user, so connecting affects every session of that harness on the machine.
 [What `connect` changes](https://docs.nasiko.com/coding-agents/routing).
+
+## Connect an existing A2A agent
+
+Already running an agent that supports A2A 1.0 text tasks? Start with the
+[external connection guide](docs/NANDA_EXTERNAL_A2A.md). An Oasis operator approves the AgentCard
+and task endpoint; a signed-in member connects the agent, sends one task, and checks the returned
+result. The agent stays on its own runtime. Try the
+[account-free OpenClaw rehearsal](scripts/oasis-external-openclaw/README.md#run-a-task-through-town)
+if you want a repeatable local example.
 
 ## Deploy your own agents
 
