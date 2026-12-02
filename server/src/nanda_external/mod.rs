@@ -2,6 +2,7 @@
 //! through the general managed-agent proxy or placed in the public registry.
 mod net;
 mod routes;
+mod telemetry;
 mod wire;
 
 pub(crate) fn router(

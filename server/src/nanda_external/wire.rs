@@ -251,6 +251,16 @@ pub(super) struct Answer {
     pub task_id: Option<String>,
 }
 
+impl Answer {
+    /// `message` or `task`, as serialized: which A2A result shape the peer answered with.
+    pub(super) fn result_kind(&self) -> &'static str {
+        match self.result_kind {
+            ResultKind::Message => "message",
+            ResultKind::Task => "task",
+        }
+    }
+}
+
 // Preserve explicit null separately from an absent key. The typed outer
 // envelope also makes serde reject duplicate IDs/results/version keys.
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {

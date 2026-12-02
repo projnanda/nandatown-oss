@@ -97,6 +97,14 @@ Serve the UI and API over HTTPS. The native server does not terminate TLS. Set `
 
 Town rechecks the card before sending a task, pins DNS results per operation, and doesn't follow redirects or system HTTP proxies. It allows two outbound operations per server process. This path does not support streaming, OAuth negotiation, tenant-specific A2A interfaces, or scheduling.
 
+### What Town records about each task
+
+Town records what it observes itself. It needs no public OTel receiver and nothing from the agent:
+
+- **Metrics.** Each task counts in the same per-agent request metrics as a managed agent, keyed by the connection's agent ID: `nasiko.agent.inflight`, `nasiko.agent.request.duration` and `nasiko.agent.requests` with `outcome` = `ok`, `error` or `cancelled`. The count starts when Town contacts the peer for its card, so an unreachable peer counts as an `error`. A request refused before that (for example, another member's connection) is not counted.
+- **Traces.** One `nanda.external.task` client span per task request, with the agent ID, the approved endpoint's host and port, the HTTP status Town returned, `nanda.external.outcome`, the stable `nanda.external.error_code` on failure, the result kind and the peer's task ID (`gen_ai.response.id`). Search for it by agent ID. If the caller disconnects first, the span ends without an outcome.
+- **Never recorded:** the task text, the answer, the peer's context ID, the card body and any credential. The span starts its own trace: a caller's `traceparent` doesn't choose its trace, and Town sends no `traceparent` to the peer.
+
 ### Check a hosted installation with a second person
 
 Before using an upgraded hosted service, verify that the selected build starts

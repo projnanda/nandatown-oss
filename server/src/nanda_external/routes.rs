@@ -17,11 +17,12 @@ use sqlx::Connection as _;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
-use super::{net, wire};
+use super::{net, telemetry, wire};
 use crate::{
     auth::Claims,
     rate_limit::{RateLimitStore, RateLimiter},
     state::AppState,
+    telemetry::agent_request::RequestOutcome,
 };
 
 // Global PER PROCESS: at most two connections can be held by remote work.
@@ -415,7 +416,38 @@ async fn task(
     Path(id): Path<Uuid>,
     input: Result<Json<TaskInput>, JsonRejection>,
 ) -> Out<Json<wire::Answer>> {
-    let owner_id = owner(&claims)?;
+    use tracing::Instrument as _;
+    let span = telemetry::task_span(id);
+    let result = send_task(&s, &claims, id, input)
+        .instrument(span.clone())
+        .await;
+    telemetry::record_finished(
+        &span,
+        &match &result {
+            Ok(Json(answer)) => telemetry::Finished {
+                status: StatusCode::OK,
+                error_code: None,
+                result_kind: Some(answer.result_kind()),
+                task_id: answer.task_id.as_deref(),
+            },
+            Err(Failure(status, code)) => telemetry::Finished {
+                status: *status,
+                error_code: Some(code),
+                result_kind: None,
+                task_id: None,
+            },
+        },
+    );
+    result
+}
+
+async fn send_task(
+    s: &AppState,
+    claims: &Claims,
+    id: Uuid,
+    input: Result<Json<TaskInput>, JsonRejection>,
+) -> Out<Json<wire::Answer>> {
+    let owner_id = owner(claims)?;
     let input = body(input)?;
     if input.text.trim().is_empty() || input.text.len() > MAX_TEXT {
         return Err(Failure(StatusCode::BAD_REQUEST, "invalid_task_text"));
@@ -433,32 +465,56 @@ async fn task(
     .map_err(db_error)?;
     let mut tx = outbound_db.begin().await.map_err(db_error)?;
     let binding = lock_binding(&mut tx, id, owner_id).await?;
+    // From here on Oasis contacts the peer, first for its card and then for the task, so the
+    // request counts against this agent like any other hop that calls an agent. The guard
+    // records on drop: `cancelled` if the caller goes away first, otherwise set below.
+    let mut request = s.genai_metrics.begin_agent_request(&id.to_string());
+    request.set_outcome(RequestOutcome::Cancelled);
+    if let Ok(endpoint) = reqwest::Url::parse(&binding.endpoint) {
+        telemetry::record_endpoint(&endpoint);
+    }
+    let exchange = peer_exchange(s, &binding, id, owner_id, &input.text).await;
+    request.set_outcome(telemetry::request_outcome(&exchange));
+    drop(request);
+    let answer = exchange?;
+    // Read-only apart from locks. Do not turn a release error after a peer
+    // has answered into an invitation to resubmit a task.
+    drop(tx);
+    Ok(Json(answer))
+}
+
+/// Everything that talks to the peer for one task: the card check, the credential and the
+/// A2A exchange itself.
+async fn peer_exchange(
+    s: &AppState,
+    binding: &Binding,
+    id: Uuid,
+    owner_id: Uuid,
+    text: &str,
+) -> Out<wire::Answer> {
     let (client, _, card) = checked_card(&binding.card_url).await?;
     if card.endpoint.as_str() != binding.endpoint {
         return Err(endpoint_changed());
     }
-    let token = match (binding.auth_mode.as_str(), binding.peer_token_enc) {
+    let token = match (
+        binding.auth_mode.as_str(),
+        binding.peer_token_enc.as_deref(),
+    ) {
         ("none", None) if !card.requires_bearer => None,
         ("none", None) => return Err(Failure(StatusCode::CONFLICT, "peer_auth_changed")),
         ("bearer", Some(enc)) => Some(
             SecretsCrypto::try_for_agent(id)
-                .and_then(|c| {
-                    c.decrypt_with_aad(&enc, &credential_aad(owner_id, &binding.endpoint))
-                })
+                .and_then(|c| c.decrypt_with_aad(enc, &credential_aad(owner_id, &binding.endpoint)))
                 .map_err(|_| crypto_unavailable())?,
         ),
         _ => return Err(crypto_unavailable()),
     };
     if let Some(token) = token.as_deref() {
-        reject_town_credential(&s, token)?;
+        reject_town_credential(s, token)?;
     }
-    let answer = wire::invoke(&client, &card.endpoint, token.as_deref(), &input.text)
+    wire::invoke(&client, &card.endpoint, token.as_deref(), text)
         .await
-        .map_err(external_error)?;
-    // Read-only apart from locks. Do not turn a release error after a peer
-    // has answered into an invitation to resubmit a task.
-    drop(tx);
-    Ok(Json(answer))
+        .map_err(external_error)
 }
 
 async fn disconnect(
