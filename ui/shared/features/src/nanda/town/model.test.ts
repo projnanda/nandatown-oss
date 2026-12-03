@@ -102,7 +102,12 @@ describe('buildTown', () => {
     })
     expect(t.services).toEqual([
       expect.objectContaining({ id: 'gmail', label: 'Gmail', kind: 'app', inCatalog: false }),
-      expect.objectContaining({ id: 'crm', label: 'Private CRM', kind: 'server', inCatalog: false }),
+      expect.objectContaining({
+        id: 'crm',
+        label: 'Private CRM',
+        kind: 'server',
+        inCatalog: false,
+      }),
     ])
     expect(t.services.every((s) => s.createdAt === null && !s.isNew)).toBe(true)
   })
@@ -143,7 +148,10 @@ describe('buildTown', () => {
 
   it('orders agents, services and each agent’s services by the name people see', () => {
     const t = town({
-      agents: [agent('z1', { name: 'zeta' }), agent('a1', { name: 'alpha', display_name: 'Omega' })],
+      agents: [
+        agent('z1', { name: 'zeta' }),
+        agent('a1', { name: 'alpha', display_name: 'Omega' }),
+      ],
       connectors: [connector('s1', { name: 'yak' }), connector('s2', { name: 'beta' })],
       reads: new Map([['z1', [row('s1'), row('s2')]]]),
     })
@@ -156,7 +164,10 @@ describe('buildTown', () => {
     const t = town({
       agents: [
         agent('a', { description: '  Reconciles invoices ' }),
-        agent('b', { description: '   ', skills: [{ name: 'Answer tickets' }, { name: 'Refunds' }] }),
+        agent('b', {
+          description: '   ',
+          skills: [{ name: 'Answer tickets' }, { name: 'Refunds' }],
+        }),
         { id: 'c', name: 'c', status: 'running' },
       ],
       connectors: [{ connector_id: 'plain', name: 'plain' }],
@@ -167,7 +178,12 @@ describe('buildTown', () => {
       [null, []],
     ])
     expect(t.agents[2]).toEqual(
-      expect.objectContaining({ harness: false, createdAt: null, isNew: false, services: 'pending' }),
+      expect.objectContaining({
+        harness: false,
+        createdAt: null,
+        isNew: false,
+        services: 'pending',
+      }),
     )
     expect(t.services[0]).toEqual(
       expect.objectContaining({ kind: 'server', inCatalog: true, createdAt: null, isNew: false }),

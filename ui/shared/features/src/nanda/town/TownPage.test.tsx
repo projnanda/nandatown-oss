@@ -101,7 +101,9 @@ describe('Town page', () => {
     renderApp('/town')
 
     expect(await screen.findByRole('heading', { name: copy.title, level: 1 })).toBeInTheDocument()
-    const nav = screen.getAllByRole('link', { name: copy.nav }).find((l) => l.getAttribute('href') === '/town')
+    const nav = screen
+      .getAllByRole('link', { name: copy.nav })
+      .find((l) => l.getAttribute('href') === '/town')
     expect(nav).toBeDefined()
     expect(await screen.findByText(copy.summary(4, 1, 6, 1, 5))).toBeInTheDocument()
 
@@ -110,8 +112,14 @@ describe('Town page', () => {
     expect(within(billing).getByRole('rowheader')).toHaveTextContent('Billing bot')
     expect(within(billing).getByText('Reconciles invoices')).toBeInTheDocument()
     expect(within(billing).getByText(copy.newBadge)).toBeInTheDocument()
-    expect(within(billing).getByRole('link', { name: 'Billing bot' })).toHaveAttribute('href', '/agents/billing')
-    expect(within(billing).getByRole('link', { name: 'Stripe' })).toHaveAttribute('href', '/mcp/stripe')
+    expect(within(billing).getByRole('link', { name: 'Billing bot' })).toHaveAttribute(
+      'href',
+      '/agents/billing',
+    )
+    expect(within(billing).getByRole('link', { name: 'Stripe' })).toHaveAttribute(
+      'href',
+      '/mcp/stripe',
+    )
     expect(within(billing).queryByText('Workspace')).toBeNull()
     const support = rowOf(agents, /support/)
     expect(within(support).getByText('Answer tickets')).toBeInTheDocument()
@@ -127,15 +135,21 @@ describe('Town page', () => {
     expect(within(stripe).getByRole('link', { name: 'Billing bot' })).toBeInTheDocument()
     expect(within(stripe).getByRole('link', { name: 'support' })).toBeInTheDocument()
     expect(within(stripe).getByText(copy.kind.server)).toBeInTheDocument()
-    expect(within(rowOf(services, /Unused CRM/)).getByText(copy.services.unused)).toBeInTheDocument()
-    expect(within(rowOf(services, /Workspace/)).getByText(copy.services.everyAgent)).toBeInTheDocument()
+    expect(
+      within(rowOf(services, /Unused CRM/)).getByText(copy.services.unused),
+    ).toBeInTheDocument()
+    expect(
+      within(rowOf(services, /Workspace/)).getByText(copy.services.everyAgent),
+    ).toBeInTheDocument()
     expect(within(rowOf(services, /Gmail/)).getByText(copy.kind.app)).toBeInTheDocument()
     const crm = rowOf(services, /Private CRM/)
     expect(within(crm).getByText(copy.services.notShared)).toBeInTheDocument()
     expect(within(crm).queryByRole('link', { name: 'Private CRM' })).toBeNull()
     expect(within(rowOf(services, /Zendesk/)).getByText(copy.newBadge)).toBeInTheDocument()
 
-    const read = requests.urls.map((u) => u.pathname).filter((p) => p.startsWith('/api/mcp/agents/'))
+    const read = requests.urls
+      .map((u) => u.pathname)
+      .filter((p) => p.startsWith('/api/mcp/agents/'))
     requests.stop()
     expect(new Set(read)).toEqual(
       new Set(['billing', 'support', 'quiet'].map((id) => `/api/mcp/agents/${id}/my-connections`)),
@@ -146,9 +160,13 @@ describe('Town page', () => {
     serve([agent('slow')], [connector('stripe', { display_name: 'Stripe' })], { slow: 'never' })
     renderApp('/town')
     const services = await servicesTable()
-    expect(within(rowOf(services, /Stripe/)).getByText(copy.services.usedByPending)).toBeInTheDocument()
+    expect(
+      within(rowOf(services, /Stripe/)).getByText(copy.services.usedByPending),
+    ).toBeInTheDocument()
     expect(within(services).queryByText(copy.services.unused)).toBeNull()
-    expect(within(rowOf(await agentsTable(), /slow/)).getByText(copy.agents.servicesLoading)).toBeInTheDocument()
+    expect(
+      within(rowOf(await agentsTable(), /slow/)).getByText(copy.agents.servicesLoading),
+    ).toBeInTheDocument()
     expect(screen.getByText(copy.progress.pending(1))).toBeInTheDocument()
   })
 
@@ -156,9 +174,13 @@ describe('Town page', () => {
     serve([agent('flaky')], [connector('stripe', { display_name: 'Stripe' })], { flaky: 'error' })
     renderApp('/town')
     const agents = await agentsTable()
-    expect(await within(rowOf(agents, /flaky/)).findByText(copy.agents.servicesUnknown)).toBeInTheDocument()
+    expect(
+      await within(rowOf(agents, /flaky/)).findByText(copy.agents.servicesUnknown),
+    ).toBeInTheDocument()
     const services = await servicesTable()
-    expect(within(rowOf(services, /Stripe/)).getByText(copy.services.usedByFailed)).toBeInTheDocument()
+    expect(
+      within(rowOf(services, /Stripe/)).getByText(copy.services.usedByFailed),
+    ).toBeInTheDocument()
     expect(within(services).queryByText(copy.services.unused)).toBeNull()
     expect(screen.getByText(copy.progress.failed(1))).toBeInTheDocument()
   })

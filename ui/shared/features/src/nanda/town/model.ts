@@ -99,7 +99,11 @@ export interface TownInput {
 }
 
 /** Added within [`NEW_WITHIN_DAYS`] of `now`. A date a little ahead of `now` is clock skew, and new; none is not. */
-export function isNew(createdAt: string | null | undefined, now: Date, days = NEW_WITHIN_DAYS): boolean {
+export function isNew(
+  createdAt: string | null | undefined,
+  now: Date,
+  days = NEW_WITHIN_DAYS,
+): boolean {
   if (!createdAt) return false
   const at = Date.parse(createdAt)
   if (Number.isNaN(at)) return false
