@@ -90,9 +90,12 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
   with it.
 - The hook check's self-test proves this with a merge simulation.
 
-After every upstream sync, `scripts/nanda/check-hooks.sh` (Phase 0) checks that each hook is
-still in place. Nothing else in `cli/`, `server/src/state.rs`, `server/src/openapi.rs`,
-`ui/shared/app-core/src/shell/nav.ts` or the generated OpenAPI schema is edited.
+On every pull request, sync PRs included, `scripts/nanda/check-hooks.sh` checks that each hook
+in the table is still in place, the UI ones too: the Town's nav item, its route file, and `/town`
+in the generated route tree. Nanda CI's `ui` job then typechecks every edition and runs NANDA's UI
+tests, so a sync that breaks the Town fails there too. Nothing else in `cli/`,
+`server/src/state.rs`, `server/src/openapi.rs`, `ui/shared/app-core/src/shell/nav.ts` or the
+generated OpenAPI schema is edited.
 
 ## The twelve layers on this platform
 

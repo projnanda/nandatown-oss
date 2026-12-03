@@ -1,12 +1,14 @@
 name: Nanda CI
 
-# Checks for the NANDA Town port (docs/NANDA_PORT.md). Two jobs:
+# Checks for the NANDA Town port (docs/NANDA_PORT.md). Three jobs:
 #   - hooks: the few hooks NANDA keeps in files the upstream sync owns are still in place.
 #     Runs on every pull request, so a `Sync upstream core` merge that drops or moves one
 #     fails here instead of silently unwiring the port.
 #   - rust: fmt, clippy and tests for the nanda-* crates only. Unlike the workspace clippy in
 #     verify-build.yml, this clippy blocks; `--no-deps` keeps it to NANDA's own lines, so a lint
 #     in an upstream crate a nanda crate depends on can't turn it red.
+#   - ui: NANDA's UI (the Town, issue #12). No other workflow runs the UI's checks, so this is
+#     where a sync that breaks /town (a type error, a dropped route) turns a pull request red.
 
 on:
   push:
@@ -82,3 +84,53 @@ jobs:
       # llvm-cov leaves doctests out, so they run on their own.
       - name: cargo test --doc
         run: cargo test --locked --doc $NANDA_PKGS
+
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ui
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      # NANDA's own UI paths: the Town feature, its route, and the edition file holding its nav hook.
+      NANDA_UI: shared/features/src/nanda shared/app-shell/src/routes/_app/town.tsx oss/app/src/edition.ts
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ui/.nvmrc
+
+      # pnpm at the version ui/package.json names, as ui/README.md and server/Dockerfile set it up.
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Locate the pnpm store
+        id: pnpm-store
+        run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.dir }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
+          restore-keys: pnpm-store-${{ runner.os }}-
+
+      - name: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile
+
+      # Every edition's program, so a NANDA import or route that stops type-checking after a sync fails here.
+      - name: Typecheck
+        run: node scripts/app.ts typecheck
+
+      - name: eslint and prettier on NANDA's UI
+        run: |
+          pnpm exec eslint --max-warnings 0 $NANDA_UI
+          pnpm exec prettier --check $NANDA_UI
+
+      # Fails below 80% of lines, the port's floor (as for the Rust crates); the config's other floors still apply.
+      - name: vitest on NANDA's UI (80% line floor)
+        run: >-
+          pnpm exec vitest run shared/features/src/nanda
+          --coverage --coverage.include='shared/features/src/nanda/**'
+          --coverage.thresholds.lines=80
