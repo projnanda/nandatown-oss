@@ -1,6 +1,7 @@
 /**
  * The Town (issue #12): a company's agent landscape — what runs as agents, which services (MCP connectors) they use,
- * and what is new. This first slice shows it as two tables; the drawn town builds on the same model.
+ * and what is new. Shown as a map (the default) or as two tables, both drawn from the same model; the view is in the
+ * URL (`?view=table`), so a link opens the one it names.
  */
 import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
@@ -15,9 +16,12 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from '@nasiko/ui/primitives/empty'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@nasiko/ui/primitives/tabs'
 import { useTown } from './api'
 import { copy } from './copy'
 import type { Town } from './model'
+import type { TownSearch, TownView } from './search'
+import { TownMap } from './TownMap'
 import { AgentsTable, ServicesTable } from './TownTables'
 
 function EmptyTown() {
@@ -65,7 +69,41 @@ function Summary({ town, retry }: { town: Town; retry: () => void }) {
   )
 }
 
-export function TownPage() {
+function Views({
+  town,
+  catalogMissing,
+  view,
+  onView,
+}: {
+  town: Town
+  catalogMissing: boolean
+  view: TownView
+  onView: (view: TownView) => void
+}) {
+  return (
+    <Tabs value={view} onValueChange={(v) => onView(v === 'table' ? 'table' : 'map')}>
+      <TabsList aria-label={copy.views.label}>
+        <TabsTrigger value="map">{copy.views.map}</TabsTrigger>
+        <TabsTrigger value="table">{copy.views.table}</TabsTrigger>
+      </TabsList>
+      <TabsContent value="map">
+        <TownMap town={town} />
+      </TabsContent>
+      <TabsContent value="table" className="flex flex-col gap-6">
+        <AgentsTable town={town} />
+        <ServicesTable town={town} catalogLoaded={!catalogMissing} />
+      </TabsContent>
+    </Tabs>
+  )
+}
+
+export function TownPage({
+  search,
+  setSearch,
+}: {
+  search: TownSearch
+  setSearch: (patch: Partial<TownSearch>) => void
+}) {
   // One "now" per visit, so what counts as new does not shift while the page is open.
   const [now] = useState(() => new Date())
   const { town, loading, catalogMissing, retry } = useTown(now)
@@ -90,8 +128,12 @@ export function TownPage() {
           </StateCard>
         ) : null}
         <Summary town={town} retry={retry} />
-        <AgentsTable town={town} />
-        <ServicesTable town={town} catalogLoaded={!catalogMissing} />
+        <Views
+          town={town}
+          catalogMissing={catalogMissing}
+          view={search.view ?? 'map'}
+          onView={(v) => setSearch({ view: v === 'table' ? 'table' : undefined })}
+        />
       </>
     )
   }
