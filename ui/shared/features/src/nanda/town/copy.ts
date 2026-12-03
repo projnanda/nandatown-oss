@@ -54,6 +54,8 @@ export const copy = {
     harnesses: (n: number) => count(n, 'coding harness', 'coding harnesses'),
     agents: 'Agents',
     services: 'Services',
+    /** The scrolling box around the drawing (it scrolls sideways on narrow screens). */
+    region: 'Town map',
   },
   legend: {
     label: 'Map key',
@@ -64,7 +66,8 @@ export const copy = {
       server: 'MCP server',
       app: 'App',
       alwaysOn: 'Always on, for every deployed agent',
-      road: 'Road: the agent uses the service',
+      road: 'Road: the agent uses the service; a dot marks where it lands',
+      unused: 'Faint, dashed roof: no agent uses it yet',
       flag: `Flag: new in the last ${NEW_WITHIN_DAYS} days`,
     },
   },

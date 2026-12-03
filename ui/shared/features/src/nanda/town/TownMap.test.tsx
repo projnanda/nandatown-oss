@@ -103,9 +103,7 @@ describe('Town map', () => {
     expect(drawing.querySelector('[data-building="service:stripe"]')).not.toHaveAttribute(
       'data-unused',
     )
-    expect(
-      screen.getByRole('region', { name: copy.map.region }).contains(drawing),
-    ).toBe(true)
+    expect(screen.getByRole('region', { name: copy.map.region }).contains(drawing)).toBe(true)
   })
 
   it('never marks a service unused while agents are still being read', async () => {
@@ -159,6 +157,9 @@ describe('Town map', () => {
     serveTown()
     renderApp('/town?view=bogus')
     expect(await map()).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: copy.views.map })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: copy.views.map })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
   })
 })

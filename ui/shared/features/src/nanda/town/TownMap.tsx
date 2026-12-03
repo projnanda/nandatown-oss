@@ -2,21 +2,29 @@
  * The Town drawn as a small isometric town (issue #12, slice 1b): agents on the left, services on the right, and a
  * road across the avenue for every agent that uses a service. One named image for now; the Table view holds the same
  * facts as text, and the next slice makes the buildings selectable.
+ *
+ * Painter's order: ground, roads (under the buildings), buildings back to front, then on top the roads again in thin
+ * dashes with a dot at each end (so a road running behind a building still shows where it lands), the names (each on
+ * its own roof) and the quarters' captions.
  */
-import { Swatch } from '@nasiko/ui/composites/chart-marks'
+import { useRef } from 'react'
 import { Building } from './Building'
 import { copy } from './copy'
 import { pts, type Pt } from './iso'
-import { labelAt, layoutTown, type Placed, type TownLayout } from './layout'
+import { captionAt, labelAt, layoutTown, type Placed, type Road, type TownLayout } from './layout'
 import type { Town } from './model'
-import { agentTone, serviceTone, TONES, type Tone } from './tones'
+import { TownLegend } from './TownLegend'
+import { useOverflowsX } from './useOverflowsX'
 
-/** Longer names are cut, with the full name in the Table view. */
-const LABEL_MAX = 24
-const short = (s: string) => (s.length > LABEL_MAX ? `${s.slice(0, LABEL_MAX - 1)}…` : s)
+/** Longer names are cut (by character, so an emoji stays whole), with the full name in the Table view. */
+const LABEL_MAX = 16
+const short = (s: string) => {
+  const chars = Array.from(s)
+  return chars.length > LABEL_MAX ? `${chars.slice(0, LABEL_MAX - 1).join('')}…` : s
+}
 
-/** Above a quarter's back corner, clear of the tallest building standing there. */
-const CAPTION_RISE = 72
+/** Below this width the drawing scrolls sideways instead of shrinking its names past reading. */
+const MIN_WIDTH = 1100
 
 function Ground({ layout }: { layout: TownLayout }) {
   const plot = (corners: Pt[]) =>
@@ -31,14 +39,81 @@ function Ground({ layout }: { layout: TownLayout }) {
   )
 }
 
-/** The quarters' names, drawn over everything so no building hides them. */
+function RoadsUnder({ roads }: { roads: readonly Road[] }) {
+  return (
+    <g
+      fill="none"
+      stroke="var(--muted-foreground)"
+      strokeOpacity={0.6}
+      strokeWidth={1.5}
+      strokeLinecap="round"
+    >
+      {roads.map((r) => (
+        <path key={r.key} data-road={r.key} d={r.d} />
+      ))}
+    </g>
+  )
+}
+
+function RoadsOver({ roads }: { roads: readonly Road[] }) {
+  return (
+    <g>
+      <g
+        fill="none"
+        stroke="var(--muted-foreground)"
+        strokeOpacity={0.5}
+        strokeWidth={0.75}
+        strokeDasharray="3 3"
+      >
+        {roads.map((r) => (
+          <path key={r.key} d={r.d} />
+        ))}
+      </g>
+      <g style={{ fill: 'var(--muted-foreground)' }} stroke="var(--background)" strokeWidth={1}>
+        {roads.flatMap((r) => [
+          <circle key={`${r.key}:from`} data-road-end="" cx={r.from[0]} cy={r.from[1]} r={2.5} />,
+          <circle key={`${r.key}:to`} data-road-end="" cx={r.to[0]} cy={r.to[1]} r={2.5} />,
+        ])}
+      </g>
+    </g>
+  )
+}
+
+function Labels({
+  buildings,
+  name,
+}: {
+  buildings: readonly Placed[]
+  name: (b: Placed) => string
+}) {
+  return (
+    <g
+      textAnchor="middle"
+      dominantBaseline="middle"
+      className="fill-foreground text-[11px]"
+      stroke="var(--background)"
+      strokeWidth={3}
+      paintOrder="stroke"
+    >
+      {buildings.map((b) => {
+        const [x, y] = labelAt(b)
+        return (
+          <text key={b.key} x={x} y={y}>
+            {name(b)}
+          </text>
+        )
+      })}
+    </g>
+  )
+}
+
 function Captions({ layout }: { layout: TownLayout }) {
-  const caption = (corners: Pt[], text: string) => {
-    const top = corners[0]
-    return top ? (
+  const caption = (plot: Pt[], text: string) => {
+    const at = captionAt(plot)
+    return at ? (
       <text
-        x={top[0]}
-        y={top[1] - CAPTION_RISE}
+        x={at[0]}
+        y={at[1]}
         textAnchor="middle"
         className="fill-muted-foreground text-xs font-medium"
       >
@@ -54,115 +129,63 @@ function Captions({ layout }: { layout: TownLayout }) {
   )
 }
 
-function Legend() {
-  const { items } = copy.legend
-  const tone = (t: Tone, text: string) => (
-    <li key={t} className="flex items-center gap-1.5">
-      <Swatch series={TONES[t]} />
-      {text}
-    </li>
-  )
-  return (
-    <ul
-      aria-label={copy.legend.label}
-      className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground"
-    >
-      {tone('running', items.running)}
-      {tone('idle', items.idle)}
-      {tone('harness', items.harness)}
-      {tone('server', items.server)}
-      {tone('app', items.app)}
-      {tone('always-on', items.alwaysOn)}
-      <li className="flex items-center gap-1.5">
-        <Swatch
-          series={{ fill: 'var(--muted-foreground)', edge: 'var(--muted-foreground)' }}
-          line
-        />
-        {items.road}
-      </li>
-      <li className="flex items-center gap-1.5">
-        <svg aria-hidden viewBox="0 0 10 12" className="h-3 w-2.5">
-          <line x1={1} y1={0} x2={1} y2={12} stroke="var(--foreground)" strokeWidth={1.25} />
-          <polygon points="1,0 10,3 1,6" style={{ fill: 'var(--primary)' }} />
-        </svg>
-        {items.flag}
-      </li>
-    </ul>
-  )
-}
-
 export function TownMap({ town }: { town: Town }) {
+  const scroller = useRef<HTMLDivElement>(null)
+  const scrolls = useOverflowsX(scroller)
   const layout = layoutTown(town)
   const agents = new Map(town.agents.map((a) => [a.id, a]))
   const services = new Map(town.services.map((s) => [s.id, s]))
-  const complete = town.pendingAgents === 0 && town.failedAgents === 0
   const harnesses = town.agents.filter((a) => a.harness).length
+  // "Unused" is only known once every agent's read is in.
+  const complete = town.pendingAgents === 0 && town.failedAgents === 0
   const { x, y, w, h } = layout.viewBox
 
   const name = (b: Placed) => {
+    // A count is never cut; names are.
     if (b.kind === 'harnesses') return copy.map.harnesses(harnesses)
-    return (b.kind === 'agent' ? agents.get(b.id)?.label : services.get(b.id)?.label) ?? b.id
+    return short((b.kind === 'agent' ? agents.get(b.id)?.label : services.get(b.id)?.label) ?? b.id)
   }
   const building = (b: Placed) => {
-    if (b.kind === 'harnesses')
-      return <Building key={b.key} placed={b} tone="harness" isNew={false} faded={false} />
-    if (b.kind === 'agent') {
-      const a = agents.get(b.id)
-      return a ? (
-        <Building key={b.key} placed={b} tone={agentTone(a)} isNew={a.isNew} faded={false} />
-      ) : null
+    if (b.kind === 'service') {
+      const s = services.get(b.id)
+      const unused = !!s && complete && s.kind !== 'always-on' && s.agentIds.length === 0
+      return <Building key={b.key} placed={b} isNew={s?.isNew ?? false} unused={unused} />
     }
-    const s = services.get(b.id)
-    if (!s) return null
-    const unused = complete && s.kind !== 'always-on' && s.agentIds.length === 0
-    return <Building key={b.key} placed={b} tone={serviceTone(s)} isNew={s.isNew} faded={unused} />
+    const isNew = b.kind === 'agent' && (agents.get(b.id)?.isNew ?? false)
+    return <Building key={b.key} placed={b} isNew={isNew} unused={false} />
   }
 
   return (
     <figure className="flex flex-col gap-3">
-      <svg
-        role="img"
-        aria-label={copy.map.label(
-          town.agents.length - harnesses,
-          harnesses,
-          town.services.length,
-          layout.roads.length,
-        )}
-        viewBox={`${x} ${y} ${w} ${h}`}
-        className="h-auto max-h-[70vh] w-full"
+      <div
+        ref={scroller}
+        role="region"
+        aria-label={copy.map.region}
+        // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- a tab stop only while it scrolls, so keyboard users can scroll it (as the table primitive does)
+        tabIndex={scrolls ? 0 : undefined}
+        className="overflow-x-auto rounded-md focus-visible:outline-2 focus-visible:outline-ring"
       >
-        <Ground layout={layout} />
-        <g
-          fill="none"
-          stroke="var(--muted-foreground)"
-          strokeOpacity={0.6}
-          strokeWidth={1.5}
-          strokeLinecap="round"
+        <svg
+          role="img"
+          aria-label={copy.map.label(
+            town.agents.length - harnesses,
+            harnesses,
+            town.services.length,
+            layout.roads.length,
+          )}
+          viewBox={`${x} ${y} ${w} ${h}`}
+          className="h-auto w-full"
+          style={{ minWidth: Math.min(w, MIN_WIDTH) }}
         >
-          {layout.roads.map((r) => (
-            <path key={r.key} data-road={r.key} d={r.d} />
-          ))}
-        </g>
-        {layout.buildings.map(building)}
-        <g
-          textAnchor="middle"
-          className="fill-foreground text-[11px]"
-          stroke="var(--background)"
-          strokeWidth={3}
-          paintOrder="stroke"
-        >
-          {layout.buildings.map((b) => {
-            const [lx, ly] = labelAt(b)
-            return (
-              <text key={b.key} x={lx} y={ly}>
-                {short(name(b))}
-              </text>
-            )
-          })}
-        </g>
-        <Captions layout={layout} />
-      </svg>
-      <Legend />
+          <Ground layout={layout} />
+          <RoadsUnder roads={layout.roads} />
+          {layout.buildings.map(building)}
+          <RoadsOver roads={layout.roads} />
+          <Labels buildings={layout.buildings} name={name} />
+          <Captions layout={layout} />
+        </svg>
+      </div>
+      <TownLegend />
     </figure>
   )
 }
