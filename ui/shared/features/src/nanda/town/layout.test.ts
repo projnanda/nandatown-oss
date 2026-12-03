@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { P } from './iso'
-import { AVENUE_HALF, FOOT, layoutTown, type Placed } from './layout'
+import { ground, P, up, type Pt } from './iso'
+import {
+  AVENUE_HALF,
+  captionAt,
+  FLAG_HEIGHT,
+  FOOT,
+  LABEL_HALF_WIDTH,
+  labelAt,
+  layoutTown,
+  peakOf,
+  type Placed,
+} from './layout'
 import type { Town, TownAgent, TownService } from './model'
+import { SHAPE } from './shapes'
 
 const agent = (id: string, serviceIds: string[] = []): TownAgent => ({
   id,
@@ -51,6 +62,38 @@ const overlap = (a: Placed, b: Placed) =>
   a.i < b.i + FOOT && b.i < a.i + FOOT && a.j < b.j + FOOT && b.j < a.j + FOOT
 
 const many = (prefix: string, n: number) => Array.from({ length: n }, (_, k) => `${prefix}${k}`)
+
+/** The convex hull of points (monotone chain), counter-clockwise in screen coordinates. */
+function hull(points: readonly Pt[]): Pt[] {
+  const sorted = points.toSorted((a, b) => a[0] - b[0] || a[1] - b[1])
+  const cross = (o: Pt, a: Pt, b: Pt) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+  const half = (list: readonly Pt[]) =>
+    list.reduce<Pt[]>((acc, p) => {
+      const out = [...acc]
+      while (out.length >= 2 && cross(out[out.length - 2]!, out[out.length - 1]!, p) <= 0) out.pop()
+      return [...out, p]
+    }, [])
+  const lower = half(sorted)
+  const upper = half(sorted.toReversed())
+  return [...lower.slice(0, -1), ...upper.slice(0, -1)]
+}
+
+/** A building's outline on screen: its ground, its walls' tops and, for a house, its roof's apex. */
+function outline(b: Placed): Pt[] {
+  const { wall, roof } = SHAPE[b.tone]
+  const base = ground(b.i, b.j, FOOT, FOOT)
+  const apex = roof > 0 ? [up(P(b.i + FOOT / 2, b.j + FOOT / 2), wall + roof)] : []
+  return hull([...base, ...base.map((p) => up(p, wall)), ...apex])
+}
+
+/** Strictly inside a convex polygon. */
+function inside(p: Pt, polygon: readonly Pt[]): boolean {
+  const sides = polygon.map((a, k) => {
+    const b = polygon[(k + 1) % polygon.length]!
+    return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+  })
+  return sides.every((s) => s > 0) || sides.every((s) => s < 0)
+}
 
 describe('layoutTown', () => {
   it('puts every agent left of the avenue and every service right of it', () => {
@@ -121,19 +164,54 @@ describe('layoutTown', () => {
     expect(depth).toEqual(depth.toSorted((x, y) => x - y))
   })
 
-  it('frames everything it draws', () => {
-    const { buildings, viewBox } = layoutTown(
+  it('frames everything it draws: roofs, flags, names and captions', () => {
+    const { buildings, plots, viewBox } = layoutTown(
       town(
         many('a', 5).map((id) => agent(id)),
-        many('s', 2).map((id) => service(id)),
+        [service('tall', [], { kind: 'always-on' }), service('s')],
       ),
     )
-    for (const [x, y] of buildings.flatMap(corners)) {
+    const drawn: Pt[] = buildings.flatMap((b) => {
+      const [lx, ly] = labelAt(b)
+      const [px, py] = peakOf(b)
+      return [
+        ...corners(b),
+        [lx - LABEL_HALF_WIDTH, ly] as Pt,
+        [lx + LABEL_HALF_WIDTH, ly] as Pt,
+        [px, py - FLAG_HEIGHT] as Pt,
+      ]
+    })
+    const captions = [captionAt(plots.agents), captionAt(plots.services)].flatMap((c) =>
+      c ? [c] : [],
+    )
+    expect(captions).toHaveLength(2)
+    for (const [x, y] of [...drawn, ...captions]) {
       expect(x).toBeGreaterThanOrEqual(viewBox.x)
       expect(x).toBeLessThanOrEqual(viewBox.x + viewBox.w)
       expect(y).toBeGreaterThanOrEqual(viewBox.y)
       expect(y).toBeLessThanOrEqual(viewBox.y + viewBox.h)
     }
+  })
+
+  it('puts each name on its own building, and never on one drawn in front of it', () => {
+    const idle = (id: string) => ({ ...agent(id), status: 'parked' })
+    const harness = (id: string) => ({ ...agent(id), harness: true, services: 'harness' as const })
+    const { buildings } = layoutTown(
+      town(
+        [...many('a', 9).map((id) => agent(id)), ...many('p', 6).map(idle), harness('h')],
+        [
+          ...many('s', 5).map((id) => service(id)),
+          service('app', [], { kind: 'app' }),
+          service('ws', [], { kind: 'always-on' }),
+        ],
+      ),
+    )
+    buildings.forEach((b, k) => {
+      const at = labelAt(b)
+      expect(inside(at, outline(b)), `${b.key}'s name on itself`).toBe(true)
+      for (const nearer of buildings.slice(k + 1))
+        expect(inside(at, outline(nearer)), `${b.key}'s name on ${nearer.key}`).toBe(false)
+    })
   })
 
   it('gathers coding harnesses into one building: they bring their own MCP setup, so no roads', () => {
@@ -147,6 +225,7 @@ describe('layoutTown', () => {
     expect(buildings.filter((b) => b.kind !== 'service').map((b) => b.key)).toEqual(
       expect.arrayContaining(['agent:billing', 'agent:support', 'harnesses']),
     )
+    expect(buildings.find((b) => b.key === 'harnesses')?.tone).toBe('harness')
     expect(buildings.filter((b) => b.kind !== 'service')).toHaveLength(3)
   })
 
