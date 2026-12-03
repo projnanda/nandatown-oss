@@ -106,9 +106,12 @@ jobs:
       - name: Enable pnpm
         run: corepack enable
 
+      # Assigned first, so a corepack or pnpm failure fails this step rather than the cache's.
       - name: Locate the pnpm store
         id: pnpm-store
-        run: echo "dir=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+        run: |
+          dir="$(pnpm store path --silent)"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v4
         with:
@@ -123,10 +126,13 @@ jobs:
       - name: Typecheck
         run: node scripts/app.ts typecheck
 
-      - name: eslint and prettier on NANDA's UI
-        run: |
-          pnpm exec eslint --max-warnings 0 $NANDA_UI
-          pnpm exec prettier --check $NANDA_UI
+      - name: eslint on NANDA's UI
+        run: pnpm exec eslint --max-warnings 0 $NANDA_UI
+
+      # Runs even when eslint fails, so one run reports both.
+      - name: prettier on NANDA's UI
+        if: ${{ !cancelled() }}
+        run: pnpm exec prettier --check $NANDA_UI
 
       # Fails below 80% of lines, the port's floor (as for the Rust crates); the config's other floors still apply.
       - name: vitest on NANDA's UI (80% line floor)
@@ -134,3 +140,12 @@ jobs:
           pnpm exec vitest run shared/features/src/nanda
           --coverage --coverage.include='shared/features/src/nanda/**'
           --coverage.thresholds.lines=80
+
+      # Vitest regenerates the route tree from the route files as it starts (TanStack's router plugin), so a
+      # tree that a sync merged by hand, dropping or unmounting /town, shows up here as a diff.
+      - name: The committed route tree matches its routes
+        run: |
+          git diff --exit-code -- oss/app/src/routeTree.gen.ts || {
+            echo "::error file=ui/oss/app/src/routeTree.gen.ts::differs from what its routes generate; rebuild it (cd ui && node scripts/app.ts build oss) and commit it"
+            exit 1
+          }
