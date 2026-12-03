@@ -139,7 +139,10 @@ describe('layoutTown', () => {
   it('gathers coding harnesses into one building: they bring their own MCP setup, so no roads', () => {
     const harness = (id: string) => ({ ...agent(id), harness: true, services: 'harness' as const })
     const { buildings } = layoutTown(
-      town([agent('billing'), harness('claude'), harness('codex'), agent('support')], [service('s')]),
+      town(
+        [agent('billing'), harness('claude'), harness('codex'), agent('support')],
+        [service('s')],
+      ),
     )
     expect(buildings.filter((b) => b.kind !== 'service').map((b) => b.key)).toEqual(
       expect.arrayContaining(['agent:billing', 'agent:support', 'harnesses']),
@@ -148,7 +151,12 @@ describe('layoutTown', () => {
   })
 
   it('keeps a big quarter about square, not a long strip', () => {
-    const { buildings } = layoutTown(town(many('a', 100).map((id) => agent(id)), []))
+    const { buildings } = layoutTown(
+      town(
+        many('a', 100).map((id) => agent(id)),
+        [],
+      ),
+    )
     const span = (v: (b: Placed) => number) =>
       Math.max(...buildings.map(v)) - Math.min(...buildings.map(v))
     expect(Math.abs(span((b) => b.i) - span((b) => b.j))).toBeLessThanOrEqual(3)
