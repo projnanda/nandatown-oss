@@ -63,6 +63,7 @@ merged when someone reviews it. The port therefore stays in paths that upstream 
 | Rust crates (package prefix `nanda-`) | `nanda/<crate>/` |
 | Server module | `server/src/nanda/` |
 | UI feature | `ui/shared/features/src/nanda/` |
+| UI page routes (one thin file per page) | `ui/shared/app-shell/src/routes/_app/<page>.tsx`, not in `.sync-manifest` |
 | Database migrations | `migrations/YYYYMMDDNN_nanda_*.sql` |
 | Workflows | `.github/workflows/nanda-*.yml` |
 | Scripts | `scripts/nanda/` |
@@ -78,7 +79,8 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
 | `Cargo.toml` | `"nanda/*",` first in `[workspace] members` | 0 |
 | `Cargo.toml` | one `# ─── Nandatown ───` block first in `[workspace.dependencies]`, ending at its first blank line | 0 |
 | `server/src/lib.rs` | `mod nanda;` and `.merge(nanda::mount(&state))` | 2 |
-| `ui/oss/app/src/edition.ts` | the `nandaLayer` entry in `layers` (agent tab and `lab` nav) | 2 |
+| `ui/oss/app/src/edition.ts` | the one `nandatown` entry in `layers`: GitHub sign-in, the Town's `observe` nav item (`/town`), later the Evaluations tab | Town |
+| `ui/oss/app/src/routeTree.gen.ts` | generated from the route files; never merged by hand, rebuilt with `vite build` after a sync | Town |
 
 **Why the `Cargo.toml` hooks come first in their lists:**
 
