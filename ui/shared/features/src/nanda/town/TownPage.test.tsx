@@ -138,9 +138,12 @@ describe('Town page', () => {
     expect(
       within(rowOf(services, /Unused CRM/)).getByText(copy.services.unused),
     ).toBeInTheDocument()
-    expect(
-      within(rowOf(services, /Workspace/)).getByText(copy.services.everyAgent),
-    ).toBeInTheDocument()
+    const workspace = rowOf(services, /Workspace/)
+    expect(within(workspace).getByText(copy.services.everyAgent)).toBeInTheDocument()
+    expect(within(workspace).getByRole('link', { name: 'Workspace' })).toHaveAttribute(
+      'href',
+      '/mcp/workspace',
+    )
     expect(within(rowOf(services, /Gmail/)).getByText(copy.kind.app)).toBeInTheDocument()
     const crm = rowOf(services, /Private CRM/)
     expect(within(crm).getByText(copy.services.notShared)).toBeInTheDocument()
@@ -183,6 +186,15 @@ describe('Town page', () => {
     ).toBeInTheDocument()
     expect(within(services).queryByText(copy.services.unused)).toBeNull()
     expect(screen.getByText(copy.progress.failed(1))).toBeInTheDocument()
+
+    serve([agent('flaky')], [connector('stripe', { display_name: 'Stripe' })], {
+      flaky: [uses('stripe')],
+    })
+    await userEvent.click(screen.getByRole('button', { name: copy.retry }))
+    expect(
+      await within(rowOf(await agentsTable(), /flaky/)).findByRole('link', { name: 'Stripe' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(copy.progress.failed(1))).toBeNull()
   })
 
   it('says "None" for an agent that uses no services, and an unknown date as such', async () => {
