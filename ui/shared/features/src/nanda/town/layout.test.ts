@@ -198,7 +198,12 @@ describe('layoutTown', () => {
     const services = many('s', 12)
     const { buildings, roads } = layoutTown(
       town(
-        many('a', 12).map((id, k) => agent(id, services.filter((_, n) => (n + k) % 3 === 0))),
+        many('a', 12).map((id, k) =>
+          agent(
+            id,
+            services.filter((_, n) => (n + k) % 3 === 0),
+          ),
+        ),
         services.map((id) => service(id, [], { kind: id === 's5' ? 'always-on' : 'server' })),
       ),
     )

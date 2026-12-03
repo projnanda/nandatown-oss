@@ -23,8 +23,8 @@ const short = (s: string) => {
   return chars.length > LABEL_MAX ? `${chars.slice(0, LABEL_MAX - 1).join('')}…` : s
 }
 
-/** Below this width the drawing scrolls sideways instead of shrinking its names past reading. */
-const MIN_WIDTH = 1100
+/** Below this width the drawing scrolls sideways instead of shrinking its names past reading (a laptop fits it). */
+const MIN_WIDTH = 880
 
 function Ground({ layout }: { layout: TownLayout }) {
   const plot = (corners: Pt[]) =>
@@ -163,7 +163,7 @@ export function TownMap({ town }: { town: Town }) {
         aria-label={copy.map.region}
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- a tab stop only while it scrolls, so keyboard users can scroll it (as the table primitive does)
         tabIndex={scrolls ? 0 : undefined}
-        className="overflow-x-auto rounded-md focus-visible:outline-2 focus-visible:outline-ring"
+        className="overflow-x-auto rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none"
       >
         <svg
           role="img"

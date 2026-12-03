@@ -122,10 +122,13 @@ function level(west: readonly Entry[], east: readonly Entry[]) {
     : { agents: quarter(west, 'west', drop), services }
 }
 
-/** Where a road meets an agent: the middle of its face toward the avenue (front right). */
-export const agentDoor = (b: Placed): Pt => P(b.i + FOOT, b.j + FOOT / 2)
-/** Where a road meets a service: the middle of its face toward the avenue (front left). */
-export const serviceDoor = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT)
+/**
+ * Where a road meets a building: the middle of its face toward the avenue, where that wall meets the roof. On the
+ * ground, the building diagonally in front (taller than the one-tile street) hid the door, and the road seemed to end
+ * on that building instead.
+ */
+export const agentDoor = (b: Placed): Pt => up(P(b.i + FOOT, b.j + FOOT / 2), SHAPE[b.tone].wall)
+export const serviceDoor = (b: Placed): Pt => up(P(b.i + FOOT / 2, b.j + FOOT), SHAPE[b.tone].wall)
 /** The middle of a building's footprint, on the ground. */
 const centre = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
 
