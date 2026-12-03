@@ -20,6 +20,7 @@ import { Route as AppOptimizationRouteImport } from './../../../shared/app-shell
 import { Route as AppRouterRouteImport } from './../../../shared/app-shell/src/routes/_app/router'
 import { Route as AppStatusRouteImport } from './../../../shared/app-shell/src/routes/_app/status'
 import { Route as AppTokenopsRouteImport } from './../../../shared/app-shell/src/routes/_app/tokenops'
+import { Route as AppTownRouteImport } from './../../../shared/app-shell/src/routes/_app/town'
 import { Route as AppAccountAppearanceRouteImport } from './../../../shared/app-shell/src/routes/_app/account.appearance'
 import { Route as AppAccountPasswordRouteImport } from './../../../shared/app-shell/src/routes/_app/account.password'
 import { Route as AppAccountShortcutsRouteImport } from './../../../shared/app-shell/src/routes/_app/account.shortcuts'
@@ -102,6 +103,11 @@ const AppStatusRoute = AppStatusRouteImport.update({
 const AppTokenopsRoute = AppTokenopsRouteImport.update({
   id: '/tokenops',
   path: '/tokenops',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppTownRoute = AppTownRouteImport.update({
+  id: '/town',
+  path: '/town',
   getParentRoute: () => AppRoute,
 } as any)
 const AppAccountAppearanceRoute = AppAccountAppearanceRouteImport.update({
@@ -262,6 +268,7 @@ export interface FileRoutesByFullPath {
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
   '/tokenops': typeof AppTokenopsRoute
+  '/town': typeof AppTownRoute
   '/account/appearance': typeof AppAccountAppearanceRoute
   '/account/password': typeof AppAccountPasswordRoute
   '/account/shortcuts': typeof AppAccountShortcutsRoute
@@ -302,6 +309,7 @@ export interface FileRoutesByTo {
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
   '/tokenops': typeof AppTokenopsRoute
+  '/town': typeof AppTownRoute
   '/': typeof AppIndexRoute
   '/account/appearance': typeof AppAccountAppearanceRoute
   '/account/password': typeof AppAccountPasswordRoute
@@ -345,6 +353,7 @@ export interface FileRoutesById {
   '/_app/router': typeof AppRouterRoute
   '/_app/status': typeof AppStatusRoute
   '/_app/tokenops': typeof AppTokenopsRoute
+  '/_app/town': typeof AppTownRoute
   '/_app/': typeof AppIndexRoute
   '/_app/account/appearance': typeof AppAccountAppearanceRoute
   '/_app/account/password': typeof AppAccountPasswordRoute
@@ -389,6 +398,7 @@ export interface FileRouteTypes {
     | '/router'
     | '/status'
     | '/tokenops'
+    | '/town'
     | '/account/appearance'
     | '/account/password'
     | '/account/shortcuts'
@@ -429,6 +439,7 @@ export interface FileRouteTypes {
     | '/router'
     | '/status'
     | '/tokenops'
+    | '/town'
     | '/'
     | '/account/appearance'
     | '/account/password'
@@ -471,6 +482,7 @@ export interface FileRouteTypes {
     | '/_app/router'
     | '/_app/status'
     | '/_app/tokenops'
+    | '/_app/town'
     | '/_app/'
     | '/_app/account/appearance'
     | '/_app/account/password'
@@ -585,6 +597,13 @@ declare module '@tanstack/react-router' {
       path: '/tokenops'
       fullPath: '/tokenops'
       preLoaderRoute: typeof AppTokenopsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/town': {
+      id: '/_app/town'
+      path: '/town'
+      fullPath: '/town'
+      preLoaderRoute: typeof AppTownRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/account/appearance': {
@@ -802,6 +821,7 @@ interface AppRouteChildren {
   AppRouterRoute: typeof AppRouterRoute
   AppStatusRoute: typeof AppStatusRoute
   AppTokenopsRoute: typeof AppTokenopsRoute
+  AppTownRoute: typeof AppTownRoute
   AppIndexRoute: typeof AppIndexRoute
   AppAccountAppearanceRoute: typeof AppAccountAppearanceRoute
   AppAccountPasswordRoute: typeof AppAccountPasswordRoute
@@ -843,6 +863,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppRouterRoute: AppRouterRoute,
   AppStatusRoute: AppStatusRoute,
   AppTokenopsRoute: AppTokenopsRoute,
+  AppTownRoute: AppTownRoute,
   AppIndexRoute: AppIndexRoute,
   AppAccountAppearanceRoute: AppAccountAppearanceRoute,
   AppAccountPasswordRoute: AppAccountPasswordRoute,
