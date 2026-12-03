@@ -113,6 +113,25 @@ check_crates() {
   fi
 }
 
+# The Town's UI hooks (issue #12): its nav item in the edition's one nandatown layer, its route in
+# the generated route tree, and the route file itself. Upstream's edition.ts is a bare
+# `export const edition = OSS`, and LayerNavItem.to is a plain string, so a sync conflict resolved
+# as "theirs" would drop /town with no type error.
+check_ui_hooks() {
+  local edition="ui/oss/app/src/edition.ts"
+  local tree="ui/oss/app/src/routeTree.gen.ts"
+  local route="ui/shared/app-shell/src/routes/_app/town.tsx"
+  if [ ! -f "$root/$edition" ] || ! grep -qF "to: '/town'" "$root/$edition"; then
+    problem "$edition: the Town's nav item (to: '/town') is missing from the nandatown layer"
+  fi
+  if [ ! -f "$root/$route" ] || ! grep -qF "createFileRoute('/_app/town')" "$root/$route"; then
+    problem "$route is missing; it is NANDA's route for the Town page"
+  fi
+  if [ ! -f "$root/$tree" ] || ! grep -qF "routes/_app/town'" "$root/$tree"; then
+    problem "$tree has no /town route; rebuild it with vite build instead of merging it by hand"
+  fi
+}
+
 if [ ! -f "$manifest" ]; then
   problem "no Cargo.toml at $root"
   exit 1
@@ -121,6 +140,7 @@ fi
 check_workspace_hooks
 check_shared_dependencies
 check_crates
+check_ui_hooks
 
 if [ "$problems" -ne 0 ]; then
   printf 'nanda hook check: %d problem(s); see docs/NANDA_PORT.md, "Hooks in synced files"\n' "$problems" >&2
