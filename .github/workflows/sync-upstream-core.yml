@@ -189,15 +189,22 @@ jobs:
           - Deployment and hosting config is NANDA's. Keep ours.
           - Core logic is upstream's. Prefer theirs unless NANDA changed it
             deliberately.
+          - NANDA's hooks in synced files (docs/NANDA_PORT.md, "Hooks in synced
+            files") stay. \`ui/oss/app/src/routeTree.gen.ts\` is generated: take
+            either side, then rebuild it (\`cd ui && node scripts/app.ts build oss\`)
+            and commit the result.
 
-          Resolving locally:
+          Resolving locally, on a branch: a pull request with conflicts runs no
+          checks, so the resolution goes through its own pull request, where
+          Nanda CI checks the hooks and the UI before anything reaches \`main\`.
 
           \`\`\`sh
           git fetch origin
-          git switch main && git pull
+          git switch -c sync/resolve-$UP_SHORT origin/main
           git merge origin/$TRACKING_BRANCH
           # resolve, then
-          git push
+          git push -u origin HEAD
+          # and open a pull request from that branch (merge it with a merge commit)
           \`\`\`
 
           Conflicts that recur every sync are a signal to make the divergence

@@ -80,7 +80,7 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
 | `Cargo.toml` | one `# ─── Nandatown ───` block first in `[workspace.dependencies]`, ending at its first blank line | 0 |
 | `server/src/lib.rs` | `mod nanda;` and `.merge(nanda::mount(&state))` | 2 |
 | `ui/oss/app/src/edition.ts` | the one `nandatown` entry in `layers`: GitHub sign-in, the Town's `observe` nav item (`/town`), later the Evaluations tab | #12 |
-| `ui/oss/app/src/routeTree.gen.ts` | generated from the route files; never merged by hand, rebuilt with `vite build` after a sync | #12 |
+| `ui/oss/app/src/routeTree.gen.ts` | generated from the route files; never merged by hand, rebuilt with `cd ui && node scripts/app.ts build oss` after a sync | #12 |
 
 **Why the `Cargo.toml` hooks come first in their lists:**
 
@@ -90,8 +90,16 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
   with it.
 - The hook check's self-test proves this with a merge simulation.
 
-After every upstream sync, `scripts/nanda/check-hooks.sh` (Phase 0) checks that each hook is
-still in place. Nothing else in `cli/`, `server/src/state.rs`, `server/src/openapi.rs`,
+`scripts/nanda/check-hooks.sh` runs on every pull request and every push to `main`. It checks
+the `Cargo.toml` hooks and the UI ones: GitHub sign-in and the Town's nav item in `edition.ts`, the
+Town's route file, and that route imported and mounted in the generated route tree. The
+`server/src/lib.rs` hook is checked once it exists (Phase 2). Nanda CI's `ui` job then typechecks
+every edition, runs NANDA's UI tests, and fails if the committed route tree differs from what its
+routes generate.
+
+GitHub runs no checks on a pull request with conflicts, so a conflicted sync is resolved on a
+branch with its own pull request (the sync PR says how), never pushed to `main` directly. Nothing
+else in `cli/`, `server/src/state.rs`, `server/src/openapi.rs`,
 `ui/shared/app-core/src/shell/nav.ts` or the generated OpenAPI schema is edited.
 
 ## The twelve layers on this platform
