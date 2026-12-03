@@ -41,6 +41,33 @@ export const copy = {
     app: 'App',
     'always-on': 'Always on',
   },
+  views: {
+    label: 'How to show the town',
+    map: 'Map',
+    table: 'Table',
+  },
+  map: {
+    /** The drawing's name; the Table view holds the details. */
+    label: (agents: number, harnesses: number, services: number, roads: number) =>
+      `Town map: ${count(agents, 'agent', 'agents')}${harnesses ? ` and ${count(harnesses, 'coding harness', 'coding harnesses')}` : ''} on the left, ${count(services, 'service', 'services')} on the right, ${count(roads, 'road', 'roads')} between them`,
+    /** The one building that stands for every coding harness. */
+    harnesses: (n: number) => count(n, 'coding harness', 'coding harnesses'),
+    agents: 'Agents',
+    services: 'Services',
+  },
+  legend: {
+    label: 'Map key',
+    items: {
+      running: 'Agent, running',
+      idle: 'Agent, not running',
+      harness: 'Coding harness',
+      server: 'MCP server',
+      app: 'App',
+      alwaysOn: 'Always on, for every deployed agent',
+      road: 'Road: the agent uses the service',
+      flag: `Flag: new in the last ${NEW_WITHIN_DAYS} days`,
+    },
+  },
   agents: {
     heading: 'Agents',
     caption: 'Agents: what runs as an agent, and the services each one uses',

@@ -17,7 +17,8 @@ export const P = (i: number, j: number): Pt => [(i - j) * HW, (i + j) * HH]
 export const up = (p: Pt, h: number): Pt => [p[0], p[1] - h]
 
 /** The points of a polygon, for an SVG `points` attribute. */
-export const pts = (a: readonly Pt[]) => a.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+export const pts = (a: readonly Pt[]) =>
+  a.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
 
 /** The ground corners of the box from (i, j), `ni` tiles along i and `nj` along j: back, right, front, left. */
 export const ground = (i: number, j: number, ni: number, nj: number): Pt[] => [
