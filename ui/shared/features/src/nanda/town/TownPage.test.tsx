@@ -109,6 +109,22 @@ describe('Town page', () => {
     expect(await within(flaky).findByText(copy.agents.servicesUnknown)).toBeInTheDocument()
   })
 
+  it('says "None" for an agent that uses no services, and lists unknown dates as a dash', async () => {
+    serve([agent('idle', { created_at: null })], [connector('stripe')], { idle: [uses('stripe', false)] })
+    renderApp('/town')
+    const agents = await screen.findByRole('table', { name: copy.agents.caption })
+    const idle = within(agents).getByRole('row', { name: /idle/ })
+    expect(await within(idle).findByText(copy.agents.noServices)).toBeInTheDocument()
+    expect(within(idle).getByText(copy.unknownDate)).toBeInTheDocument()
+  })
+
+  it('says so when the town cannot be loaded', async () => {
+    serve([], [], {})
+    server.use(http.get('/api/agents', () => HttpResponse.json({ error: 'boom' }, { status: 500 })))
+    renderApp('/town')
+    expect(await screen.findByText(copy.error)).toBeInTheDocument()
+  })
+
   it('shows an empty town with a way to add the first agent', async () => {
     serve([], [], {})
     renderApp('/town')

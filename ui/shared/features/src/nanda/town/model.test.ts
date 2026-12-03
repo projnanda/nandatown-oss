@@ -128,6 +128,36 @@ describe('buildTown', () => {
     expect(town.agents[1]?.skills).toEqual(['Answer tickets', 'Refunds'])
   })
 
+  it('fills in what a row leaves out: active, no tools count, no dates, no description', () => {
+    const town = buildTown({
+      agents: [{ id: 'bare', name: 'bare', status: 'running' }],
+      connectors: [{ connector_id: 'plain', name: 'plain' }],
+      agentConnectors: new Map([['bare', [uses('plain')]]]),
+      now: NOW,
+    })
+    expect(town.agents[0]).toEqual(
+      expect.objectContaining({
+        label: 'bare',
+        description: null,
+        skills: [],
+        harness: false,
+        createdAt: null,
+        isNew: false,
+      }),
+    )
+    expect(town.services[0]).toEqual(
+      expect.objectContaining({
+        label: 'plain',
+        description: null,
+        active: true,
+        toolCount: null,
+        createdAt: null,
+        isNew: false,
+        known: true,
+      }),
+    )
+  })
+
   it('says when an agent’s services could not be read yet, rather than showing none', () => {
     const town = buildTown({
       agents: [agent('loaded'), agent('pending')],
