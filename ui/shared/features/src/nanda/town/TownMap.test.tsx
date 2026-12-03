@@ -2,7 +2,7 @@
  * The Town map (issue #12, slice 1b) through the real app: the default view, every building drawn and named, a road
  * per link, New flags, idle agents marked, the legend, and the switch to the table view.
  */
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
@@ -46,6 +46,7 @@ function serveTown() {
       HttpResponse.json([
         agent('billing', { display_name: 'Billing bot', created_at: daysAgo(2) }),
         agent('support', { status: 'parked' }),
+        agent('coder', { is_coding_agent: true }),
       ]),
     ),
     http.get('/api/mcp/connectors', () =>
@@ -66,7 +67,7 @@ function serveTown() {
   )
 }
 
-const map = () => screen.findByRole('img', { name: copy.map.label(2, 3, 3) })
+const map = () => screen.findByRole('img', { name: copy.map.label(2, 1, 3, 3) })
 
 describe('Town map', () => {
   it('is the default view, and draws every agent and service with a road per link', async () => {
@@ -95,6 +96,18 @@ describe('Town map', () => {
     )
   })
 
+  it('gathers coding harnesses into one building with their count', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    expect(within(drawing).getByText(copy.map.harnesses(1))).toBeInTheDocument()
+    expect(drawing.querySelector('[data-building="harnesses"]')).toHaveAttribute(
+      'data-tone',
+      'harness',
+    )
+    expect(within(drawing).queryByText('coder')).toBeNull()
+  })
+
   it('has a legend that names every kind of building and mark', async () => {
     serveTown()
     renderApp('/town')
@@ -110,6 +123,9 @@ describe('Town map', () => {
     await map()
     await userEvent.click(screen.getByRole('tab', { name: copy.views.table }))
     expect(await screen.findByRole('table', { name: copy.agents.caption })).toBeInTheDocument()
-    expect(screen.queryByRole('img', { name: copy.map.label(2, 3, 3) })).toBeNull()
+    // The map's panel leaves after its exit transition (Base UI), a tick after the tables arrive.
+    await waitFor(() =>
+      expect(screen.queryByRole('img', { name: copy.map.label(2, 1, 3, 3) })).toBeNull(),
+    )
   })
 })

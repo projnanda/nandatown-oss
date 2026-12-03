@@ -15,7 +15,11 @@ const agent = (id: string, serviceIds: string[] = []): TownAgent => ({
   services: 'listed',
   serviceIds,
 })
-const service = (id: string, agentIds: string[] = [], over: Partial<TownService> = {}): TownService => ({
+const service = (
+  id: string,
+  agentIds: string[] = [],
+  over: Partial<TownService> = {},
+): TownService => ({
   id,
   label: id,
   kind: 'server',
@@ -72,7 +76,10 @@ describe('layoutTown', () => {
       ),
     )
     const clashes = buildings.flatMap((a, x) =>
-      buildings.slice(x + 1).filter((b) => overlap(a, b)).map((b) => [a.key, b.key]),
+      buildings
+        .slice(x + 1)
+        .filter((b) => overlap(a, b))
+        .map((b) => [a.key, b.key]),
     )
     expect(clashes).toEqual([])
   })
@@ -127,6 +134,38 @@ describe('layoutTown', () => {
       expect(y).toBeGreaterThanOrEqual(viewBox.y)
       expect(y).toBeLessThanOrEqual(viewBox.y + viewBox.h)
     }
+  })
+
+  it('gathers coding harnesses into one building: they bring their own MCP setup, so no roads', () => {
+    const harness = (id: string) => ({ ...agent(id), harness: true, services: 'harness' as const })
+    const { buildings } = layoutTown(
+      town([agent('billing'), harness('claude'), harness('codex'), agent('support')], [service('s')]),
+    )
+    expect(buildings.filter((b) => b.kind !== 'service').map((b) => b.key)).toEqual(
+      expect.arrayContaining(['agent:billing', 'agent:support', 'harnesses']),
+    )
+    expect(buildings.filter((b) => b.kind !== 'service')).toHaveLength(3)
+  })
+
+  it('keeps a big quarter about square, not a long strip', () => {
+    const { buildings } = layoutTown(town(many('a', 100).map((id) => agent(id)), []))
+    const span = (v: (b: Placed) => number) =>
+      Math.max(...buildings.map(v)) - Math.min(...buildings.map(v))
+    expect(Math.abs(span((b) => b.i) - span((b) => b.j))).toBeLessThanOrEqual(3)
+  })
+
+  it('keeps the two quarters level, so roads run across rather than up and down', () => {
+    const { plots } = layoutTown(
+      town(
+        many('a', 40).map((id) => agent(id)),
+        many('s', 4).map((id) => service(id)),
+      ),
+    )
+    const middle = (plot: readonly (readonly [number, number])[]) => {
+      const ys = plot.map(([, y]) => y)
+      return (Math.min(...ys) + Math.max(...ys)) / 2
+    }
+    expect(Math.abs(middle(plots.agents) - middle(plots.services))).toBeLessThanOrEqual(24)
   })
 
   it('lays out an empty quarter, or an empty town, without breaking', () => {
