@@ -1,0 +1,115 @@
+/**
+ * The Town map (issue #12, slice 1b) through the real app: the default view, every building drawn and named, a road
+ * per link, New flags, idle agents marked, the legend, and the switch to the table view.
+ */
+import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { http, HttpResponse } from 'msw'
+import { describe, expect, it } from 'vitest'
+import { renderApp } from '@nasiko/testing/renderApp'
+import { server } from '@nasiko/testing/setup'
+import { copy } from './copy'
+
+const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString()
+
+function serveTown() {
+  const agent = (id: string, over: Record<string, unknown> = {}) => ({
+    id,
+    name: id,
+    owner_id: 'u1',
+    status: 'running',
+    created_at: daysAgo(400),
+    updated_at: daysAgo(1),
+    metadata: {},
+    tags: [],
+    skills: [],
+    ...over,
+  })
+  const connector = (id: string, over: Record<string, unknown> = {}) => ({
+    connector_id: id,
+    name: id,
+    provider_type: 'mcp_server',
+    is_active: true,
+    created_at: daysAgo(400),
+    is_owner: true,
+    tool_count: 3,
+    is_connected: true,
+    ...over,
+  })
+  const uses = (id: string) => ({ connector_id: id, name: id, status: 'ready' })
+  const reads: Record<string, object[]> = {
+    billing: [uses('stripe'), uses('zendesk')],
+    support: [uses('zendesk')],
+  }
+  server.use(
+    http.get('/api/agents', () =>
+      HttpResponse.json([
+        agent('billing', { display_name: 'Billing bot', created_at: daysAgo(2) }),
+        agent('support', { status: 'parked' }),
+      ]),
+    ),
+    http.get('/api/mcp/connectors', () =>
+      HttpResponse.json({
+        data: {
+          created_by_you: [
+            connector('stripe', { display_name: 'Stripe' }),
+            connector('zendesk', { display_name: 'Zendesk' }),
+            connector('workspace', { display_name: 'Workspace', provider_type: 'system' }),
+          ],
+          shared_with_you: [],
+        },
+      }),
+    ),
+    http.get('/api/mcp/agents/:agentId/my-connections', ({ params }) =>
+      HttpResponse.json({ data: { connectors: reads[String(params.agentId)] ?? [] } }),
+    ),
+  )
+}
+
+const map = () => screen.findByRole('img', { name: copy.map.label(2, 3, 3) })
+
+describe('Town map', () => {
+  it('is the default view, and draws every agent and service with a road per link', async () => {
+    serveTown()
+    renderApp('/town')
+    expect(await screen.findByRole('tab', { name: copy.views.map })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    const drawing = await map()
+    for (const name of ['Billing bot', 'support', 'Stripe', 'Zendesk', 'Workspace'])
+      expect(within(drawing).getByText(name)).toBeInTheDocument()
+    expect(drawing.querySelectorAll('[data-road]')).toHaveLength(3)
+    expect(drawing.querySelectorAll('[data-new]')).toHaveLength(1)
+    expect(drawing.querySelector('[data-building="agent:billing"]')).toHaveAttribute(
+      'data-tone',
+      'running',
+    )
+    expect(drawing.querySelector('[data-building="agent:support"]')).toHaveAttribute(
+      'data-tone',
+      'idle',
+    )
+    expect(drawing.querySelector('[data-building="service:workspace"]')).toHaveAttribute(
+      'data-tone',
+      'always-on',
+    )
+  })
+
+  it('has a legend that names every kind of building and mark', async () => {
+    serveTown()
+    renderApp('/town')
+    await map()
+    const legend = screen.getByRole('list', { name: copy.legend.label })
+    for (const entry of Object.values(copy.legend.items))
+      expect(within(legend).getByText(entry)).toBeInTheDocument()
+  })
+
+  it('switches to the tables, and opens on them from a link', async () => {
+    serveTown()
+    renderApp('/town')
+    await map()
+    await userEvent.click(screen.getByRole('tab', { name: copy.views.table }))
+    expect(await screen.findByRole('table', { name: copy.agents.caption })).toBeInTheDocument()
+    expect(screen.queryByRole('img', { name: copy.map.label(2, 3, 3) })).toBeNull()
+  })
+})

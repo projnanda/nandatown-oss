@@ -98,7 +98,7 @@ describe('Town page', () => {
       },
     )
     const requests = recordRequests()
-    renderApp('/town')
+    renderApp('/town?view=table')
 
     expect(await screen.findByRole('heading', { name: copy.title, level: 1 })).toBeInTheDocument()
     const nav = screen
@@ -161,7 +161,7 @@ describe('Town page', () => {
 
   it('never calls a service unused while an agent is still being read', async () => {
     serve([agent('slow')], [connector('stripe', { display_name: 'Stripe' })], { slow: 'never' })
-    renderApp('/town')
+    renderApp('/town?view=table')
     const services = await servicesTable()
     expect(
       within(rowOf(services, /Stripe/)).getByText(copy.services.usedByPending),
@@ -175,7 +175,7 @@ describe('Town page', () => {
 
   it('says when an agent’s services could not be read, and does not call its services unused', async () => {
     serve([agent('flaky')], [connector('stripe', { display_name: 'Stripe' })], { flaky: 'error' })
-    renderApp('/town')
+    renderApp('/town?view=table')
     const agents = await agentsTable()
     expect(
       await within(rowOf(agents, /flaky/)).findByText(copy.agents.servicesUnknown),
@@ -199,7 +199,7 @@ describe('Town page', () => {
 
   it('says "None" for an agent that uses no services, and an unknown date as such', async () => {
     serve([agent('idle', { created_at: null })], [connector('stripe')], { idle: [] })
-    renderApp('/town')
+    renderApp('/town?view=table')
     const idle = rowOf(await agentsTable(), /idle/)
     expect(await within(idle).findByText(copy.agents.noServices)).toBeInTheDocument()
     expect(within(idle).getByText(copy.unknownDateLabel)).toBeInTheDocument()
@@ -207,7 +207,7 @@ describe('Town page', () => {
 
   it('still shows the agents when the MCP catalog cannot be read', async () => {
     serve([agent('billing')], 'error', { billing: [uses('stripe', { display_name: 'Stripe' })] })
-    renderApp('/town')
+    renderApp('/town?view=table')
     expect(await screen.findByText(copy.catalogMissing.title)).toBeInTheDocument()
     const services = await servicesTable()
     const stripe = rowOf(services, /Stripe/)
@@ -218,7 +218,7 @@ describe('Town page', () => {
   it('says so when the agents cannot be loaded, and tries again on request', async () => {
     serve([], [], {})
     server.use(http.get('/api/agents', () => HttpResponse.json({ error: 'boom' }, { status: 500 })))
-    renderApp('/town')
+    renderApp('/town?view=table')
     expect(await screen.findByText(copy.error)).toBeInTheDocument()
 
     serve([agent('back')], [], { back: [] })
@@ -228,7 +228,7 @@ describe('Town page', () => {
 
   it('shows an empty town with a way to add the first agent', async () => {
     serve([], [], {})
-    renderApp('/town')
+    renderApp('/town?view=table')
     expect(await screen.findByText(copy.empty.title)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: copy.empty.action })).toHaveAttribute('href', '/agents')
   })
