@@ -1,0 +1,13 @@
+/**
+ * The Town's numbers. Dependency-free on purpose: the edition's nav entry reads the Town's copy, which reads this, so
+ * nothing here may pull the MCP feature (or anything else) into the shell's entry chunk.
+ */
+
+/** Added within this many days, an agent or a service counts as new. */
+export const NEW_WITHIN_DAYS = 30
+
+/** A creation date at most this far ahead of the browser's clock is skew, and counts as new; further ahead, not. */
+export const FUTURE_SKEW_MS = 86_400_000
+
+/** At most this many per-agent service reads in flight, like the MCP tab's tool reads (`TOOL_READ_CONCURRENCY`). */
+export const TOWN_READ_CONCURRENCY = 4
