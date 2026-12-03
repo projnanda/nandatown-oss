@@ -113,22 +113,27 @@ check_crates() {
   fi
 }
 
-# The Town's UI hooks (issue #12): its nav item in the edition's one nandatown layer, its route in
-# the generated route tree, and the route file itself. Upstream's edition.ts is a bare
+# The UI hooks: the edition's one nandatown layer (GitHub sign-in, and the Town's nav item, issue
+# #12), the Town's route file, and that route imported and mounted in the generated route tree. Upstream's edition.ts is a bare
 # `export const edition = OSS`, and LayerNavItem.to is a plain string, so a sync conflict resolved
 # as "theirs" would drop /town with no type error.
 check_ui_hooks() {
   local edition="ui/oss/app/src/edition.ts"
   local tree="ui/oss/app/src/routeTree.gen.ts"
   local route="ui/shared/app-shell/src/routes/_app/town.tsx"
+  local rebuild="rebuild it (cd ui && node scripts/app.ts build oss) instead of merging it by hand"
   if [ ! -f "$root/$edition" ] || ! grep -qF "to: '/town'" "$root/$edition"; then
     problem "$edition: the Town's nav item (to: '/town') is missing from the nandatown layer"
+  fi
+  if [ ! -f "$root/$edition" ] || ! grep -qF "loginMethods: GithubSignIn" "$root/$edition"; then
+    problem "$edition: GitHub sign-in (loginMethods: GithubSignIn) is missing from the nandatown layer"
   fi
   if [ ! -f "$root/$route" ] || ! grep -qF "createFileRoute('/_app/town')" "$root/$route"; then
     problem "$route is missing; it is NANDA's route for the Town page"
   fi
-  if [ ! -f "$root/$tree" ] || ! grep -qF "routes/_app/town'" "$root/$tree"; then
-    problem "$tree has no /town route; rebuild it with vite build instead of merging it by hand"
+  if [ ! -f "$root/$tree" ] || ! grep -qF "routes/_app/town'" "$root/$tree" \
+    || ! grep -qF "AppTownRoute: AppTownRoute," "$root/$tree"; then
+    problem "$tree does not import and mount the /town route; $rebuild"
   fi
 }
 
