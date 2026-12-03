@@ -2,11 +2,12 @@
  * The Town's model (issue #12): the agent landscape a company sees — what runs as agents, which services (MCP
  * connectors) each one uses, and which of them are new. Pure: the page reads the APIs (`api.ts`) and hands their
  * rows here, so every rule below is tested without a server.
+ *
+ * An agent's services come from its own enabled list (`GET /api/mcp/agents/{id}/my-connections`), not from what the
+ * viewer could configure on it, so a colleague's agent shows what it really uses.
  */
-import { isAlwaysOn } from '@nasiko/features/mcp/logic'
-
-/** Added within this many days, an agent or a service counts as new. */
-export const NEW_WITHIN_DAYS = 30
+import { isAlwaysOn, labelOf } from '@nasiko/features/mcp/logic'
+import { FUTURE_SKEW_MS, NEW_WITHIN_DAYS } from './tuning'
 
 const DAY_MS = 86_400_000
 
@@ -19,160 +20,196 @@ export interface AgentInput {
   status: string
   created_at?: string | null
   skills?: readonly { name: string }[] | null
-  /** A coding harness (Claude Code, Codex, …) rather than a deployed agent. */
+  /** A coding harness (Claude Code, Codex, …): it brings its own MCP setup, which the gateway does not serve. */
   harness?: boolean
 }
 
-/** The parts of an MCP connector the Town reads (`GET /api/mcp/connectors`). */
+/** The parts of a catalog connector the Town reads (`GET /api/mcp/connectors`). */
 export interface ConnectorInput {
   connector_id: string
   name: string
   display_name?: string | null
-  description?: string | null
-  is_active?: boolean | null
-  tool_count?: number | null
   created_at?: string | null
+  /** `system` is always on for every agent (`isAlwaysOn`); `composio` is an app. */
+  provider_type?: string
 }
 
-/** One of an agent's connectors (`GET /api/mcp/agents/{id}/connectors`). */
-export interface AgentConnectorInput {
+/** One connector enabled on an agent (`my-connections`): every enabled, active one, whatever the viewer connected. */
+export interface AgentServiceInput {
   connector_id: string
   name: string
   display_name?: string | null
-  description?: string | null
-  enabled: boolean
-  /** `system` connectors are always on for every agent (`isAlwaysOn`). */
   provider_type?: string
 }
+
+/** An agent's read: its enabled connectors, or `'failed'`. An agent with no read yet is still being read. */
+export type ServicesRead = readonly AgentServiceInput[] | 'failed'
+
+/** What is known of an agent's services. */
+export type ServicesState = 'listed' | 'pending' | 'failed' | 'harness'
+
+/** An MCP server, an app (Composio), or a platform server that is on for every agent. */
+export type ServiceKind = 'server' | 'app' | 'always-on'
 
 export interface TownAgent {
   id: string
   /** The name people see: the display name, else the agent's name. */
   label: string
-  name: string
   description: string | null
   skills: string[]
   status: string
   harness: boolean
   createdAt: string | null
   isNew: boolean
-  /** The services the agent has enabled, in the Town's order. */
+  services: ServicesState
+  /** Its enabled services in the Town's order, always-on ones aside; empty unless `services` is `listed`. */
   serviceIds: string[]
-  /** False until the agent's connectors have been read; then an empty list means it uses none. */
-  servicesKnown: boolean
 }
 
 export interface TownService {
   id: string
   label: string
-  description: string | null
-  active: boolean
-  toolCount: number | null
+  kind: ServiceKind
+  /** In the viewer's MCP catalog, so its page opens; otherwise it was seen only on an agent. */
+  inCatalog: boolean
   createdAt: string | null
   isNew: boolean
-  /** False for a service an agent uses that is not in the viewer's catalog. */
-  known: boolean
-  /** The agents that use it, in the Town's order. */
+  /** The agents found using it, in the Town's order; empty for an always-on service, which every agent has. */
   agentIds: string[]
 }
 
 export interface Town {
   agents: TownAgent[]
   services: TownService[]
-  /** How many agent-uses-service links there are. */
+  /** Agent-uses-service links found, always-on services aside. */
   links: number
   newAgents: number
   newServices: number
+  /** Agents still being read, and agents that could not be read: until both are 0, "unused" is not known. */
+  pendingAgents: number
+  failedAgents: number
 }
 
 export interface TownInput {
   agents: readonly AgentInput[]
   connectors: readonly ConnectorInput[]
-  /** Per agent id; an agent missing here has not had its connectors read yet. */
-  agentConnectors: ReadonlyMap<string, readonly AgentConnectorInput[]>
+  /** Each agent's read, by agent id. */
+  reads: ReadonlyMap<string, ServicesRead>
   now: Date
 }
 
-/** Added within [`NEW_WITHIN_DAYS`] of `now`. A date slightly ahead of `now` (clock skew) is new; none is not. */
+/** Added within [`NEW_WITHIN_DAYS`] of `now`. A date a little ahead of `now` is clock skew, and new; none is not. */
 export function isNew(createdAt: string | null | undefined, now: Date, days = NEW_WITHIN_DAYS): boolean {
   if (!createdAt) return false
   const at = Date.parse(createdAt)
   if (Number.isNaN(at)) return false
-  return now.getTime() - at < days * DAY_MS
+  const age = now.getTime() - at
+  return age < days * DAY_MS && age > -FUTURE_SKEW_MS
 }
 
-const byLabel = (a: { label: string; id: string }, b: { label: string; id: string }) =>
+interface Labelled {
+  id: string
+  label: string
+}
+
+const byLabel = (a: Labelled, b: Labelled) =>
   a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id)
 
-const uses = (c: AgentConnectorInput) => c.enabled || isAlwaysOn(c)
+const kindOf = (c: { provider_type?: string }): ServiceKind => {
+  if (isAlwaysOn(c)) return 'always-on'
+  return c.provider_type === 'composio' ? 'app' : 'server'
+}
 
-export function buildTown({ agents, connectors, agentConnectors, now }: TownInput): Town {
-  const services = new Map<string, TownService>()
-  for (const c of connectors) {
-    if (services.has(c.connector_id)) continue
-    services.set(c.connector_id, {
+/** The first row of each connector, in order. */
+function firstOfEach<T extends { connector_id: string }>(rows: readonly T[]): T[] {
+  const seen = new Set<string>()
+  return rows.filter((r) => !seen.has(r.connector_id) && seen.add(r.connector_id))
+}
+
+function stateOf(a: AgentInput, read: ServicesRead | undefined): ServicesState {
+  if (a.harness) return 'harness'
+  if (read === undefined) return 'pending'
+  return read === 'failed' ? 'failed' : 'listed'
+}
+
+interface Draft extends Labelled {
+  input: AgentInput
+  services: ServicesState
+  rows: readonly AgentServiceInput[]
+}
+
+function draft(a: AgentInput, read: ServicesRead | undefined): Draft {
+  const services = stateOf(a, read)
+  const rows = services === 'listed' && read !== undefined && read !== 'failed' ? read : []
+  return { id: a.id, label: labelOf(a), input: a, services, rows }
+}
+
+function servicesOf(catalog: readonly ConnectorInput[], drafts: readonly Draft[], now: Date) {
+  const inCatalog = firstOfEach(catalog)
+  const catalogIds = new Set(inCatalog.map((c) => c.connector_id))
+  const onAgentsOnly = firstOfEach(drafts.flatMap((d) => d.rows)).filter(
+    (r) => !catalogIds.has(r.connector_id),
+  )
+  return [
+    ...inCatalog.map((c) => ({
       id: c.connector_id,
-      label: c.display_name || c.name,
-      description: c.description ?? null,
-      active: c.is_active ?? true,
-      toolCount: c.tool_count ?? null,
+      label: labelOf(c),
+      kind: kindOf(c),
+      inCatalog: true,
       createdAt: c.created_at ?? null,
       isNew: isNew(c.created_at, now),
-      known: true,
-      agentIds: [],
-    })
-  }
+    })),
+    ...onAgentsOnly.map((r) => ({
+      id: r.connector_id,
+      label: labelOf(r),
+      kind: kindOf(r),
+      inCatalog: false,
+      createdAt: null,
+      isNew: false,
+    })),
+  ]
+}
 
-  const townAgents: TownAgent[] = agents.map((a) => {
-    const read = agentConnectors.get(a.id)
-    const used = (read ?? []).filter(uses)
-    for (const c of used) {
-      if (!services.has(c.connector_id)) {
-        services.set(c.connector_id, {
-          id: c.connector_id,
-          label: c.display_name || c.name,
-          description: c.description ?? null,
-          active: true,
-          toolCount: null,
-          createdAt: null,
-          isNew: false,
-          known: false,
-          agentIds: [],
-        })
-      }
-    }
-    return {
-      id: a.id,
-      label: a.display_name || a.name,
-      name: a.name,
-      description: a.description ?? null,
-      skills: (a.skills ?? []).map((s) => s.name),
-      status: a.status,
-      harness: a.harness ?? false,
-      createdAt: a.created_at ?? null,
-      isNew: isNew(a.created_at, now),
-      serviceIds: [...new Set(used.map((c) => c.connector_id))],
-      servicesKnown: read !== undefined,
-    }
-  })
+export function buildTown({ agents, connectors, reads, now }: TownInput): Town {
+  const drafts = agents.map((a) => draft(a, reads.get(a.id))).toSorted(byLabel)
+  const found = servicesOf(connectors, drafts, now)
+  const alwaysOn = new Set(found.filter((s) => s.kind === 'always-on').map((s) => s.id))
+  const usedBy = new Map(
+    drafts.map((d) => [
+      d.id,
+      new Set(d.rows.map((r) => r.connector_id).filter((id) => !alwaysOn.has(id))),
+    ]),
+  )
+  const services: TownService[] = found
+    .map((s) => ({
+      ...s,
+      agentIds: drafts.filter((d) => usedBy.get(d.id)?.has(s.id)).map((d) => d.id),
+    }))
+    .toSorted(byLabel)
+  const order = new Map(services.map((s, i) => [s.id, i]))
 
-  townAgents.sort(byLabel)
-  const sortedServices = [...services.values()].sort(byLabel)
-  const serviceOrder = new Map(sortedServices.map((s, i) => [s.id, i]))
-  let links = 0
-  for (const a of townAgents) {
-    a.serviceIds.sort((x, y) => (serviceOrder.get(x) ?? 0) - (serviceOrder.get(y) ?? 0))
-    for (const id of a.serviceIds) {
-      services.get(id)?.agentIds.push(a.id)
-      links += 1
-    }
-  }
+  const townAgents: TownAgent[] = drafts.map(({ input: a, label, services: state }) => ({
+    id: a.id,
+    label,
+    description: a.description?.trim() || null,
+    skills: (a.skills ?? []).map((s) => s.name),
+    status: a.status,
+    harness: a.harness ?? false,
+    createdAt: a.created_at ?? null,
+    isNew: isNew(a.created_at, now),
+    services: state,
+    serviceIds: [...(usedBy.get(a.id) ?? [])].toSorted(
+      (x, y) => (order.get(x) ?? 0) - (order.get(y) ?? 0),
+    ),
+  }))
 
   return {
     agents: townAgents,
-    services: sortedServices,
-    links,
+    services,
+    links: townAgents.reduce((n, a) => n + a.serviceIds.length, 0),
     newAgents: townAgents.filter((a) => a.isNew).length,
-    newServices: sortedServices.filter((s) => s.isNew).length,
+    newServices: services.filter((s) => s.isNew).length,
+    pendingAgents: townAgents.filter((a) => a.services === 'pending').length,
+    failedAgents: townAgents.filter((a) => a.services === 'failed').length,
   }
 }
