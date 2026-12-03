@@ -79,8 +79,8 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
 | `Cargo.toml` | `"nanda/*",` first in `[workspace] members` | 0 |
 | `Cargo.toml` | one `# ─── Nandatown ───` block first in `[workspace.dependencies]`, ending at its first blank line | 0 |
 | `server/src/lib.rs` | `mod nanda;` and `.merge(nanda::mount(&state))` | 2 |
-| `ui/oss/app/src/edition.ts` | the one `nandatown` entry in `layers`: GitHub sign-in, the Town's `observe` nav item (`/town`), later the Evaluations tab | Town |
-| `ui/oss/app/src/routeTree.gen.ts` | generated from the route files; never merged by hand, rebuilt with `vite build` after a sync | Town |
+| `ui/oss/app/src/edition.ts` | the one `nandatown` entry in `layers`: GitHub sign-in, the Town's `observe` nav item (`/town`), later the Evaluations tab | #12 |
+| `ui/oss/app/src/routeTree.gen.ts` | generated from the route files; never merged by hand, rebuilt with `vite build` after a sync | #12 |
 
 **Why the `Cargo.toml` hooks come first in their lists:**
 
