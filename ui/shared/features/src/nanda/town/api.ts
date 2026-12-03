@@ -1,61 +1,75 @@
 /**
- * Reads what the Town shows: every agent, every MCP connector the viewer can see, and each agent's connectors. The
- * per-agent reads share the MCP pages' cache keys (`mcpKeys.agent`), so the agent's MCP tab and the Town never ask
- * twice for the same answer. The town itself is rebuilt on each render: `buildTown` is linear and cheap, and the
- * React Compiler memoizes the page.
+ * Reads what the Town shows: every agent, the viewer's MCP catalog, and each agent's own enabled services.
+ *
+ * The per-agent read is `useMyConnections`' (`GET /api/mcp/agents/{id}/my-connections`, same key and parse, so the
+ * shared-agent MCP tab and the Town share one cache entry). Unlike `.../connectors`, it lists every connector enabled
+ * on the agent whatever the viewer has connected, which is what "the services this agent uses" means. One read per
+ * agent until a batch read exists, through a limiter; coding harnesses are not read (the gateway does not serve them).
  */
 import { useQueries } from '@tanstack/react-query'
 import { apiData } from '@nasiko/data-access/client'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
 import { isHarness } from '@nasiko/features/agents/status'
 import { mcpKeys, useConnectors } from '@nasiko/features/mcp/api'
-import { agentConnectorsSchema, type AgentConnectors } from '@nasiko/features/mcp/types'
-import { buildTown, type AgentConnectorInput, type Town } from './model'
+import { callerConnectionsSchema, type CallerConnections } from '@nasiko/features/mcp/types'
+import { createLimiter } from '@nasiko/features/observability/limiter'
+import { buildTown, type AgentInput, type ServicesRead, type Town } from './model'
+import { TOWN_READ_CONCURRENCY } from './tuning'
+
+const limiter = createLimiter(TOWN_READ_CONCURRENCY)
+
+const agentServicesQuery = (agentId: string) => ({
+  queryKey: [...mcpKeys.agent(agentId), 'mine'] as const,
+  queryFn: ({ signal }: { signal: AbortSignal }) =>
+    limiter(signal, () =>
+      apiData<CallerConnections>(`/api/mcp/agents/${encodeURIComponent(agentId)}/my-connections`, {
+        signal,
+        schema: callerConnectionsSchema,
+      }),
+    ),
+})
 
 export interface TownData {
   town: Town | null
   loading: boolean
+  /** The agents could not be read: there is no town to show. */
   error: unknown
-  /** Agents whose connectors could not be read (shown as unknown rather than as none). */
-  failedAgents: ReadonlySet<string>
+  /** The catalog could not be read: the town shows only services seen on agents, without dates. */
+  catalogMissing: boolean
+  retry: () => void
 }
-
-const agentConnectorsQuery = (agentId: string) => ({
-  queryKey: mcpKeys.agent(agentId),
-  queryFn: ({ signal }: { signal: AbortSignal }) =>
-    apiData<AgentConnectors>(`/api/mcp/agents/${encodeURIComponent(agentId)}/connectors`, {
-      signal,
-      schema: agentConnectorsSchema,
-    }),
-})
 
 export function useTown(now: Date): TownData {
   const directory = useAgentsDirectory()
-  const connectors = useConnectors()
-  const agents = directory.data ?? []
-  const perAgent = useQueries({
-    queries: agents.map((a) => ({ ...agentConnectorsQuery(a.id), retry: false })),
-  })
+  const catalog = useConnectors()
+  const agents: AgentInput[] = (directory.data ?? []).map((a) => ({ ...a, harness: isHarness(a) }))
+  const readable = agents.filter((a) => !a.harness)
+  const results = useQueries({ queries: readable.map((a) => agentServicesQuery(a.id)) })
 
-  const failedAgents = new Set(agents.filter((_, i) => perAgent[i]?.isError).map((a) => a.id))
-  if (!directory.data || !connectors.data) {
-    return {
-      town: null,
-      loading: directory.isPending || connectors.isPending,
-      error: directory.error ?? connectors.error,
-      failedAgents,
-    }
+  const retry = () => {
+    void directory.refetch()
+    void catalog.refetch()
   }
-  const agentConnectors = new Map<string, readonly AgentConnectorInput[]>()
-  agents.forEach((a, i) => {
-    const read = perAgent[i]?.data
-    if (read) agentConnectors.set(a.id, read.connectors)
-  })
-  const town = buildTown({
-    agents: agents.map((a) => ({ ...a, harness: isHarness(a) })),
-    connectors: [...connectors.data.created_by_you, ...connectors.data.shared_with_you],
-    agentConnectors,
-    now,
-  })
-  return { town, loading: false, error: null, failedAgents }
+  if (directory.isPending || catalog.isPending) {
+    return { town: null, loading: true, error: null, catalogMissing: false, retry }
+  }
+  if (!directory.data) {
+    return { town: null, loading: false, error: directory.error, catalogMissing: false, retry }
+  }
+
+  const reads = new Map<string, ServicesRead>(
+    readable.flatMap((a, i): [string, ServicesRead][] => {
+      const r = results[i]
+      if (r?.data) return [[a.id, r.data.connectors]]
+      return r?.isError ? [[a.id, 'failed']] : []
+    }),
+  )
+  const connectors = catalog.data
+    ? [...catalog.data.created_by_you, ...catalog.data.shared_with_you].map((c) => ({
+        ...c,
+        provider_type: typeof c['provider_type'] === 'string' ? c['provider_type'] : undefined,
+      }))
+    : []
+  const town = buildTown({ agents, connectors, reads, now })
+  return { town, loading: false, error: null, catalogMissing: !catalog.data, retry }
 }

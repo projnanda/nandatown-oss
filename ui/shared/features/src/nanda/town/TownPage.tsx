@@ -7,7 +7,7 @@ import { useState } from 'react'
 import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { StateCard } from '@nasiko/ui/composites/state-card'
-import { buttonVariants } from '@nasiko/ui/primitives/button'
+import { Button, buttonVariants } from '@nasiko/ui/primitives/button'
 import {
   Empty,
   EmptyContent,
@@ -17,6 +17,7 @@ import {
 } from '@nasiko/ui/primitives/empty'
 import { useTown } from './api'
 import { copy } from './copy'
+import type { Town } from './model'
 import { AgentsTable, ServicesTable } from './TownTables'
 
 function EmptyTown() {
@@ -35,35 +36,59 @@ function EmptyTown() {
   )
 }
 
+function Summary({ town }: { town: Town }) {
+  return (
+    <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+      <p>
+        {copy.summary(
+          town.agents.length,
+          town.newAgents,
+          town.services.length,
+          town.newServices,
+          town.links,
+        )}
+      </p>
+      {town.pendingAgents > 0 ? <p>{copy.progress.pending(town.pendingAgents)}</p> : null}
+      {town.failedAgents > 0 ? <p>{copy.progress.failed(town.failedAgents)}</p> : null}
+    </div>
+  )
+}
+
+const RetryButton = ({ onClick }: { onClick: () => void }) => (
+  <Button variant="outline" size="sm" onClick={onClick}>
+    {copy.retry}
+  </Button>
+)
+
 export function TownPage() {
   // One "now" per visit, so what counts as new does not shift while the page is open.
   const [now] = useState(() => new Date())
-  const { town, loading, error, failedAgents } = useTown(now)
+  const { town, loading, catalogMissing, retry } = useTown(now)
 
   let body
-  if (town) {
-    body =
-      town.agents.length === 0 && town.services.length === 0 ? (
-        <EmptyTown />
-      ) : (
-        <>
-          <p className="text-sm text-muted-foreground">
-            {copy.summary(
-              town.agents.length,
-              town.newAgents,
-              town.services.length,
-              town.newServices,
-              town.links,
-            )}
-          </p>
-          <AgentsTable town={town} failedAgents={failedAgents} />
-          <ServicesTable town={town} />
-        </>
-      )
-  } else if (loading) {
+  if (loading) {
     body = <PageLoader label={copy.loading} />
-  } else if (error) {
-    body = <StateCard tone="error" title={copy.error} />
+  } else if (!town) {
+    body = <StateCard tone="error" title={copy.error} action={<RetryButton onClick={retry} />} />
+  } else if (town.agents.length === 0 && town.services.length === 0 && !catalogMissing) {
+    body = <EmptyTown />
+  } else {
+    body = (
+      <>
+        {catalogMissing ? (
+          <StateCard
+            tone="warning"
+            title={copy.catalogMissing.title}
+            action={<RetryButton onClick={retry} />}
+          >
+            {copy.catalogMissing.body}
+          </StateCard>
+        ) : null}
+        <Summary town={town} />
+        <AgentsTable town={town} />
+        <ServicesTable town={town} catalogLoaded={!catalogMissing} />
+      </>
+    )
   }
 
   return (
