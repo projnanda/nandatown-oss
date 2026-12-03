@@ -194,6 +194,25 @@ describe('layoutTown', () => {
     }
   })
 
+  it('ends every road where it shows on its own building, not behind a nearer one', () => {
+    const services = many('s', 12)
+    const { buildings, roads } = layoutTown(
+      town(
+        many('a', 12).map((id, k) => agent(id, services.filter((_, n) => (n + k) % 3 === 0))),
+        services.map((id) => service(id, [], { kind: id === 's5' ? 'always-on' : 'server' })),
+      ),
+    )
+    const order = new Map(buildings.map((b, k) => [b.key, k]))
+    const nearer = (key: string) => buildings.slice((order.get(key) ?? 0) + 1)
+    expect(roads.length).toBeGreaterThan(20)
+    for (const r of roads) {
+      for (const b of nearer(`agent:${r.agentId}`))
+        expect(inside(r.from, outline(b)), `${r.key} starts behind ${b.key}`).toBe(false)
+      for (const b of nearer(`service:${r.serviceId}`))
+        expect(inside(r.to, outline(b)), `${r.key} lands behind ${b.key}`).toBe(false)
+    }
+  })
+
   it('puts each name on its own building, and never on one drawn in front of it', () => {
     const idle = (id: string) => ({ ...agent(id), status: 'parked' })
     const harness = (id: string) => ({ ...agent(id), harness: true, services: 'harness' as const })
