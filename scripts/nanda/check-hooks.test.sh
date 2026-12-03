@@ -166,6 +166,16 @@ dir="$(fixture route-tree-without-town)"
 drop_line "$dir/ui/oss/app/src/routeTree.gen.ts" "routes/_app/town'"
 expect_fail "routeTree.gen.ts without the Town route" "$dir" 'routeTree.gen.ts'
 
+# A hunk-by-hunk "theirs" can keep the import yet drop the line that mounts the route: /town 404s,
+# and the tree is @ts-nocheck, so typecheck cannot see it.
+dir="$(fixture route-tree-unmounted)"
+drop_line "$dir/ui/oss/app/src/routeTree.gen.ts" "AppTownRoute: AppTownRoute,"
+expect_fail "routeTree.gen.ts imports the Town route but does not mount it" "$dir" 'routeTree.gen.ts'
+
+dir="$(fixture github-sign-in-dropped)"
+drop_line "$dir/ui/oss/app/src/edition.ts" "loginMethods: GithubSignIn"
+expect_fail "GitHub sign-in dropped from edition.ts" "$dir" 'GitHub sign-in'
+
 dir="$(fixture town-route-deleted)"
 rm "$dir/ui/shared/app-shell/src/routes/_app/town.tsx"
 expect_fail "Town route file deleted" "$dir" 'routes/_app/town.tsx'
