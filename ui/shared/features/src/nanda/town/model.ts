@@ -3,6 +3,7 @@
  * connectors) each one uses, and which of them are new. Pure: the page reads the APIs (`api.ts`) and hands their
  * rows here, so every rule below is tested without a server.
  */
+import { isAlwaysOn } from '@nasiko/features/mcp/logic'
 
 /** Added within this many days, an agent or a service counts as new. */
 export const NEW_WITHIN_DAYS = 30
@@ -40,8 +41,8 @@ export interface AgentConnectorInput {
   display_name?: string | null
   description?: string | null
   enabled: boolean
-  /** `system` connectors are always on for every agent. */
-  provider_type?: string | null
+  /** `system` connectors are always on for every agent (`isAlwaysOn`). */
+  provider_type?: string
 }
 
 export interface TownAgent {
@@ -103,7 +104,7 @@ export function isNew(createdAt: string | null | undefined, now: Date, days = NE
 const byLabel = (a: { label: string; id: string }, b: { label: string; id: string }) =>
   a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id)
 
-const uses = (c: AgentConnectorInput) => c.enabled || c.provider_type === 'system'
+const uses = (c: AgentConnectorInput) => c.enabled || isAlwaysOn(c)
 
 export function buildTown({ agents, connectors, agentConnectors, now }: TownInput): Town {
   const services = new Map<string, TownService>()
