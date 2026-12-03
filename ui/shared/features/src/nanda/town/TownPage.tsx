@@ -36,7 +36,13 @@ function EmptyTown() {
   )
 }
 
-function Summary({ town }: { town: Town }) {
+const RetryButton = ({ onClick }: { onClick: () => void }) => (
+  <Button variant="outline" size="sm" onClick={onClick}>
+    {copy.retry}
+  </Button>
+)
+
+function Summary({ town, retry }: { town: Town; retry: () => void }) {
   return (
     <div className="flex flex-col gap-1 text-sm text-muted-foreground">
       <p>
@@ -49,16 +55,15 @@ function Summary({ town }: { town: Town }) {
         )}
       </p>
       {town.pendingAgents > 0 ? <p>{copy.progress.pending(town.pendingAgents)}</p> : null}
-      {town.failedAgents > 0 ? <p>{copy.progress.failed(town.failedAgents)}</p> : null}
+      {town.failedAgents > 0 ? (
+        <p className="flex flex-wrap items-center gap-2">
+          {copy.progress.failed(town.failedAgents)}
+          <RetryButton onClick={retry} />
+        </p>
+      ) : null}
     </div>
   )
 }
-
-const RetryButton = ({ onClick }: { onClick: () => void }) => (
-  <Button variant="outline" size="sm" onClick={onClick}>
-    {copy.retry}
-  </Button>
-)
 
 export function TownPage() {
   // One "now" per visit, so what counts as new does not shift while the page is open.
@@ -84,7 +89,7 @@ export function TownPage() {
             {copy.catalogMissing.body}
           </StateCard>
         ) : null}
-        <Summary town={town} />
+        <Summary town={town} retry={retry} />
         <AgentsTable town={town} />
         <ServicesTable town={town} catalogLoaded={!catalogMissing} />
       </>

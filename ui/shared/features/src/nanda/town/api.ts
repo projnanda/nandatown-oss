@@ -46,9 +46,11 @@ export function useTown(now: Date): TownData {
   const readable = agents.filter((a) => !a.harness)
   const results = useQueries({ queries: readable.map((a) => agentServicesQuery(a.id)) })
 
+  // Refetches what failed: the agent list, the catalog, and any agent whose read failed.
   const retry = () => {
     void directory.refetch()
     void catalog.refetch()
+    for (const r of results) if (r.isError) void r.refetch()
   }
   if (directory.isPending || catalog.isPending) {
     return { town: null, loading: true, error: null, catalogMissing: false, retry }

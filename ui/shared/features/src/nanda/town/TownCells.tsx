@@ -41,9 +41,9 @@ export function Added({ at, isNew }: { at: string | null; isNew: boolean }) {
   )
 }
 
-/** The service's name: a link to its MCP page when it is a server in the viewer's catalog. */
+/** The service's name: a link to its MCP page when the viewer's catalog has it (apps have no page). */
 export function ServiceName({ service }: { service: TownService }) {
-  if (service.kind !== 'server' || !service.inCatalog) return <>{service.label}</>
+  if (service.kind === 'app' || !service.inCatalog) return <>{service.label}</>
   return (
     <Link
       to="/mcp/$connectorId"

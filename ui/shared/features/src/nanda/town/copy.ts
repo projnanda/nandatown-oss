@@ -65,7 +65,7 @@ export const copy = {
     unused: 'No agent uses it yet',
     usedByPending: 'None found yet, still checking',
     usedByFailed: 'None found, but some agents couldn’t be read',
-    everyAgent: 'Every agent (always on)',
+    everyAgent: 'Every deployed agent (always on)',
     notShared: 'Not shared with you',
   },
   empty: {
