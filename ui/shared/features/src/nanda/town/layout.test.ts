@@ -66,7 +66,8 @@ const many = (prefix: string, n: number) => Array.from({ length: n }, (_, k) => 
 /** The convex hull of points (monotone chain), counter-clockwise in screen coordinates. */
 function hull(points: readonly Pt[]): Pt[] {
   const sorted = points.toSorted((a, b) => a[0] - b[0] || a[1] - b[1])
-  const cross = (o: Pt, a: Pt, b: Pt) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+  const cross = (o: Pt, a: Pt, b: Pt) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
   const half = (list: readonly Pt[]) =>
     list.reduce<Pt[]>((acc, p) => {
       const out = [...acc]

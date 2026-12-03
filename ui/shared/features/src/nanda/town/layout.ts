@@ -9,8 +9,12 @@
  * screen), and the higher one is slid down along (1, 1), which moves it straight down the screen, until the two are
  * level. Coding harnesses use no gateway services, so they stand together as one building.
  */
-import { HH, P, type Pt, ground } from './iso'
+import { HH, P, type Pt, ground, up } from './iso'
 import type { Town } from './model'
+import { FLAG_HEIGHT, SHAPE } from './shapes'
+import { agentTone, serviceTone, type Tone } from './tones'
+
+export { FLAG_HEIGHT } from './shapes'
 
 /** A building's footprint, in tiles. */
 export const FOOT = 2
@@ -22,10 +26,10 @@ export const AVENUE_HALF = 2
 /** The key and id of the one building that stands for every coding harness. */
 export const HARNESSES = 'harnesses'
 
-/** Room above the ground for the tallest building and its flag, below the front corner for a label, and around all. */
-const SKY = 100
-const LABEL_BELOW = 32
-const LABEL_HALF_WIDTH = 64
+/** Half the widest name's width in px (16 characters at 11 px), framed either side of its anchor. */
+export const LABEL_HALF_WIDTH = 56
+/** A quarter's caption, above its back corner and clear of the tallest building standing there. */
+export const CAPTION_RISE = 72
 const MARGIN = 16
 
 export type BuildingKind = 'agent' | 'harnesses' | 'service'
@@ -38,6 +42,8 @@ export interface Placed {
   /** The footprint's back corner, in tiles. */
   i: number
   j: number
+  /** Its kind of building and colour, which also sets how tall it stands (`SHAPE`). */
+  tone: Tone
 }
 
 export interface Road {
@@ -75,7 +81,7 @@ function grid(n: number) {
 /** How far out a quarter of `rows` rows starts, so its nearest corner stays a tile clear of the avenue. */
 const startFor = (rows: number) => (rows - 1) * PITCH + FOOT + AVENUE_HALF + 1
 
-type Entry = Pick<Placed, 'key' | 'kind' | 'id'>
+type Entry = Pick<Placed, 'key' | 'kind' | 'id' | 'tone'>
 type Side = 'west' | 'east'
 
 /** A quarter's buildings and ground, `drop` tiles further down the screen. West mirrors east across the avenue. */
@@ -120,10 +126,28 @@ function level(west: readonly Entry[], east: readonly Entry[]) {
 export const agentDoor = (b: Placed): Pt => P(b.i + FOOT, b.j + FOOT / 2)
 /** Where a road meets a service: the middle of its face toward the avenue (front left). */
 export const serviceDoor = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT)
-/** Where a building's name sits: under its front corner. */
+/** The middle of a building's footprint, on the ground. */
+const centre = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
+
+/**
+ * Where a building's name sits: on its own roof (the flat top, or part way up a house's pyramid). Under the front
+ * corner, a name landed on the building in front, so the map named the wrong one.
+ */
 export const labelAt = (b: Placed): Pt => {
-  const [x, y] = P(b.i + FOOT, b.j + FOOT)
-  return [x, y + 18]
+  const { wall, roof } = SHAPE[b.tone]
+  return up(centre(b), wall + roof * 0.4)
+}
+
+/** Where a New flag stands: a house's apex, or a flat roof's back corner (above its name, never on it). */
+export const peakOf = (b: Placed): Pt => {
+  const { wall, roof } = SHAPE[b.tone]
+  return roof > 0 ? up(centre(b), wall + roof) : up(P(b.i, b.j), wall)
+}
+
+/** Where a quarter's caption sits, or null for an empty quarter. */
+export const captionAt = (plot: readonly Pt[]): Pt | null => {
+  const back = plot[0]
+  return back ? up(back, CAPTION_RISE) : null
 }
 
 const n1 = (v: number) => v.toFixed(1)
@@ -133,43 +157,60 @@ function curve(from: Pt, to: Pt) {
   return `M${n1(from[0])},${n1(from[1])} C${n1(from[0] + pull)},${n1(from[1])} ${n1(to[0] - pull)},${n1(to[1])} ${n1(to[0])},${n1(to[1])}`
 }
 
-function frame(buildings: readonly Placed[], shapes: readonly Pt[]): ViewBox {
+/** The smallest box around the points, by a loop: spreading thousands of values into Math.min overflows the stack. */
+function bounds(points: readonly Pt[]) {
+  let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity]
+  for (const [x, y] of points) {
+    minX = Math.min(minX, x)
+    minY = Math.min(minY, y)
+    maxX = Math.max(maxX, x)
+    maxY = Math.max(maxY, y)
+  }
+  return { minX, minY, maxX, maxY }
+}
+
+/** Everything drawn: the ground, each building's footprint, flag and name, and the captions. */
+function frame(buildings: readonly Placed[], plots: readonly (readonly Pt[])[]): ViewBox {
   const points: Pt[] = [
-    ...shapes,
+    ...plots.flat(),
+    ...plots.flatMap((plot) => {
+      const at = captionAt(plot)
+      return at ? [at] : []
+    }),
     ...buildings.flatMap((b) => {
-      const corners = ground(b.i, b.j, FOOT, FOOT)
       const [lx, ly] = labelAt(b)
-      const top = Math.min(...corners.map(([, y]) => y)) - SKY
-      const front = Math.max(...corners.map(([, y]) => y)) + LABEL_BELOW
+      const [px, py] = peakOf(b)
       return [
-        ...corners,
+        ...ground(b.i, b.j, FOOT, FOOT),
         [lx - LABEL_HALF_WIDTH, ly] as Pt,
         [lx + LABEL_HALF_WIDTH, ly] as Pt,
-        [lx, top] as Pt,
-        [lx, front] as Pt,
+        [px, py - FLAG_HEIGHT] as Pt,
       ]
     }),
   ]
   // Nothing to draw: a small empty frame, so the view box is still valid.
   if (!points.length) return { x: -MARGIN, y: -MARGIN, w: 2 * MARGIN, h: 2 * MARGIN }
-  const x = Math.min(...points.map(([px]) => px)) - MARGIN
-  const y = Math.min(...points.map(([, py]) => py)) - MARGIN
-  const w = Math.max(...points.map(([px]) => px)) + MARGIN - x
-  const h = Math.max(...points.map(([, py]) => py)) + MARGIN - y
-  return { x, y, w, h }
+  const { minX, minY, maxX, maxY } = bounds(points)
+  return {
+    x: minX - MARGIN,
+    y: minY - MARGIN,
+    w: maxX - minX + 2 * MARGIN,
+    h: maxY - minY + 2 * MARGIN,
+  }
 }
 
 export function layoutTown(town: Town): TownLayout {
   const west: Entry[] = town.agents
     .filter((a) => !a.harness)
-    .map((a) => ({ key: `agent:${a.id}`, kind: 'agent', id: a.id }))
+    .map((a) => ({ key: `agent:${a.id}`, kind: 'agent', id: a.id, tone: agentTone(a) }))
   const harnesses: Entry[] = town.agents.some((a) => a.harness)
-    ? [{ key: HARNESSES, kind: 'harnesses', id: HARNESSES }]
+    ? [{ key: HARNESSES, kind: 'harnesses', id: HARNESSES, tone: 'harness' }]
     : []
   const east: Entry[] = town.services.map((s) => ({
     key: `service:${s.id}`,
     kind: 'service',
     id: s.id,
+    tone: serviceTone(s),
   }))
   const { agents, services } = level([...west, ...harnesses], east)
   const buildings = [...agents.buildings, ...services.buildings].toSorted(
@@ -202,6 +243,6 @@ export function layoutTown(town: Town): TownLayout {
     buildings,
     roads,
     plots: { agents: agents.plot, services: services.plot },
-    viewBox: frame(buildings, [...agents.plot, ...services.plot]),
+    viewBox: frame(buildings, [agents.plot, services.plot]),
   }
 }
