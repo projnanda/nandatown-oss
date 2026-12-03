@@ -11,12 +11,19 @@ trap 'rm -rf "$work"' EXIT
 
 failures=0
 
+# The UI files the checker reads: the edition's nav hook, the generated route tree, the Town route.
+ui_files='ui/oss/app/src/edition.ts ui/oss/app/src/routeTree.gen.ts ui/shared/app-shell/src/routes/_app/town.tsx'
+
 # A copy of the parts of the repository the checker reads, as fixture $1.
 fixture() {
-  local dir="$work/$1"
+  local dir="$work/$1" f
   mkdir -p "$dir/nanda"
   cp "$repo/Cargo.toml" "$dir/Cargo.toml"
   cp -R "$repo/nanda/." "$dir/nanda/"
+  for f in $ui_files; do
+    mkdir -p "$dir/$(dirname "$f")"
+    cp "$repo/$f" "$dir/$f"
+  done
   printf '%s\n' "$dir"
 }
 
@@ -142,6 +149,26 @@ dir="$(fixture upstream-declares-ours)"
 insert_before "$dir/Cargo.toml" '[profile.release]' 'indexmap = "2.14"'
 expect_fail "upstream now declares a crate the Nandatown block declares" "$dir" \
   'indexmap is declared by upstream too'
+
+# The Town's UI hooks (issue #12). Upstream's edition.ts is a bare `export const edition = OSS`, so a
+# sync conflict resolved as "theirs" drops the Town's nav item (and GitHub sign-in) without a type error.
+dir="$(fixture edition-from-upstream)"
+printf "import { OSS } from '@nasiko/app-core/edition/edition'\n\nexport const edition = OSS\n" \
+  > "$dir/ui/oss/app/src/edition.ts"
+expect_fail "edition.ts taken from upstream" "$dir" "the Town's nav item"
+
+dir="$(fixture town-nav-dropped)"
+drop_line "$dir/ui/oss/app/src/edition.ts" "'/town'"
+expect_fail "Town nav item dropped from edition.ts" "$dir" "the Town's nav item"
+
+# The route tree is generated: a sync that takes upstream's drops /town; it must be rebuilt, not merged.
+dir="$(fixture route-tree-without-town)"
+drop_line "$dir/ui/oss/app/src/routeTree.gen.ts" "routes/_app/town'"
+expect_fail "routeTree.gen.ts without the Town route" "$dir" 'routeTree.gen.ts'
+
+dir="$(fixture town-route-deleted)"
+rm "$dir/ui/shared/app-shell/src/routes/_app/town.tsx"
+expect_fail "Town route file deleted" "$dir" 'routes/_app/town.tsx'
 
 # The hooks sit at the head of their lists because upstream appends at the tail (and may
 # insert under its own section comments). Neither kind of upstream edit may conflict.
