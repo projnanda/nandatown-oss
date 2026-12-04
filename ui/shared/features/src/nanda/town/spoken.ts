@@ -36,7 +36,7 @@ export function spokenNames(town: Town, buildings: readonly Placed[]): Map<strin
         const a = agents.get(b.id)
         if (!a) return []
         const status = STATUS[displayStatus(a.status, a.harness)].label
-        return [[b.key, names.agent(a.label, status, a.isNew, uses(a))]]
+        return [[b.key, names.agent(a.label, status, a.isNew, a.active, uses(a))]]
       }
       const s = services.get(b.id)
       if (!s) return []

@@ -6,15 +6,31 @@
  * on the agent whatever the viewer has connected, which is what "the services this agent uses" means. One read per
  * agent until a batch read exists, through a limiter; coding harnesses are not read (the gateway does not serve them).
  */
-import { useQueries } from '@tanstack/react-query'
-import { apiData } from '@nasiko/data-access/client'
+import { useQueries, useQuery } from '@tanstack/react-query'
+import { z } from 'zod'
+import { apiData, withQuery } from '@nasiko/data-access/client'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
 import { isHarness } from '@nasiko/features/agents/status'
 import { mcpKeys, useConnectors } from '@nasiko/features/mcp/api'
 import { callerConnectionsSchema, type CallerConnections } from '@nasiko/features/mcp/types'
 import { createLimiter } from '@nasiko/features/observability/limiter'
-import { buildTown, type AgentInput, type ServicesRead, type Town } from './model'
-import { TOWN_READ_CONCURRENCY } from './tuning'
+import {
+  activeAgentIds,
+  buildTown,
+  type AgentInput,
+  type FlowRoot,
+  type ServicesRead,
+  type Town,
+} from './model'
+import { ACTIVE_POLL_MS, RUNNING_FLOWS_LIMIT, TOWN_READ_CONCURRENCY } from './tuning'
+
+/** The two fields of a running flow the Town reads (`GET /api/flows`, `Paginated<Flow>`'s `data`). */
+const flowRootsSchema = z.array(
+  z.looseObject({
+    root_agent_id: z.string().nullable().optional(),
+    root_agent_name: z.string().nullable().optional(),
+  }),
+)
 
 const limiter = createLimiter(TOWN_READ_CONCURRENCY)
 
@@ -39,12 +55,32 @@ export interface TownData {
   retry: () => void
 }
 
+/**
+ * The flows running right now (`GET /api/flows?status=running`, one page under the Town's own key, so the Flows
+ * page's paged cache is untouched), asked again every ACTIVE_POLL_MS; their root agents are the ones handling a
+ * request (`activeAgentIds`). These are the viewer's own requests. Traffic is a hint, so a failed read shows none.
+ */
+function useRunningFlows(): readonly FlowRoot[] {
+  const running = useQuery({
+    queryKey: ['nanda', 'town', 'running-flows'] as const,
+    queryFn: ({ signal }) =>
+      apiData<FlowRoot[]>(
+        withQuery('/api/flows', { status: 'running', limit: RUNNING_FLOWS_LIMIT, offset: 0 }),
+        { signal, schema: flowRootsSchema },
+      ),
+    refetchInterval: ACTIVE_POLL_MS,
+  })
+  // A failed poll keeps TanStack's last answer; stale traffic would be wrong, so show none.
+  return running.isError ? [] : (running.data ?? [])
+}
+
 export function useTown(now: Date): TownData {
   const directory = useAgentsDirectory()
   const catalog = useConnectors()
   const agents: AgentInput[] = (directory.data ?? []).map((a) => ({ ...a, harness: isHarness(a) }))
   const readable = agents.filter((a) => !a.harness)
   const results = useQueries({ queries: readable.map((a) => agentServicesQuery(a.id)) })
+  const running = useRunningFlows()
 
   // Refetches what failed: the agent list, the catalog, and any agent whose read failed.
   const retry = () => {
@@ -72,6 +108,7 @@ export function useTown(now: Date): TownData {
         provider_type: typeof c['provider_type'] === 'string' ? c['provider_type'] : undefined,
       }))
     : []
-  const town = buildTown({ agents, connectors, reads, now })
+  const active = activeAgentIds(running, agents)
+  const town = buildTown({ agents, connectors, reads, now, active })
   return { town, loading: false, error: null, catalogMissing: !catalog.data, retry }
 }

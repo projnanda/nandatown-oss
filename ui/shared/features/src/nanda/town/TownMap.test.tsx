@@ -6,14 +6,15 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { delay, http, HttpResponse } from 'msw'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { server } from '@nasiko/testing/setup'
 import { copy } from './copy'
+import { ACTIVE_POLL_MS } from './tuning'
 
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString()
 
-function serveTown(pending = false, drop: readonly string[] = []) {
+function serveTown(pending = false, drop: readonly string[] = [], running: readonly string[] = []) {
   const agent = (id: string, over: Record<string, unknown> = {}) => ({
     id,
     name: id,
@@ -65,6 +66,20 @@ function serveTown(pending = false, drop: readonly string[] = []) {
         },
       }),
     ),
+    // Running flows: the agents handling a request right now are their root agents.
+    http.get('/api/flows', ({ request }) => {
+      const status = new URL(request.url).searchParams.get('status')
+      const data = running.map((id, k) => ({
+        flow_id: `flow-${k}`,
+        root_agent_id: id,
+        status: 'running',
+        created_at: daysAgo(0),
+      }))
+      return HttpResponse.json({
+        data: !status || status === 'running' ? data : [],
+        total: data.length,
+      })
+    }),
     http.get('/api/mcp/agents/:agentId/my-connections', async ({ params }) => {
       if (pending) await delay('infinite')
       return HttpResponse.json({ data: { connectors: reads[String(params.agentId)] ?? [] } })
@@ -136,6 +151,7 @@ describe('Town map', () => {
     const legend = screen.getByRole('list', { name: copy.legend.label })
     for (const entry of Object.values(copy.legend.items))
       expect(within(legend).getByText(entry)).toBeInTheDocument()
+    expect(within(legend).getByText(copy.legend.traffic.moving)).toBeInTheDocument()
   })
 
   it('switches views in the URL without adding history, and falls back to the map', async () => {
@@ -393,5 +409,110 @@ describe('Town map', () => {
     await map()
     const details = screen.getByRole('region', { name: copy.details.label })
     expect(within(details).getByText(copy.details.nothing)).toBeInTheDocument()
+  })
+
+  it('runs traffic along the roads of an agent handling a request right now', async () => {
+    serveTown(false, [], ['billing'])
+    renderApp('/town')
+    const drawing = await map()
+    const billing = await within(drawing).findByRole('button', {
+      name: 'Billing bot, agent, running, new, active now, uses 2 services',
+    })
+    const traffic = [...drawing.querySelectorAll('[data-traffic]')].map((t) =>
+      t.getAttribute('data-traffic'),
+    )
+    expect(traffic.toSorted()).toEqual(['billing->stripe', 'billing->zendesk'])
+    // Two dots per road, both already on it: the second starts half a lap along, never parked at the corner.
+    const motions = [...drawing.querySelectorAll('animateMotion')]
+    expect(motions).toHaveLength(4)
+    for (const m of motions) expect(m.getAttribute('begin')).toMatch(/^(0s|-[\d.]+s)$/)
+    // The agent itself is marked busy, roads or not.
+    expect(drawing.querySelector('[data-busy="agent:billing"]')).toBeInTheDocument()
+
+    await userEvent.click(billing)
+    const details = screen.getByRole('region', { name: copy.details.label })
+    expect(within(details).getByText(copy.activeNow, { exact: false })).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('tab', { name: copy.views.table }))
+    const agents = await screen.findByRole('table', { name: copy.agents.caption })
+    expect(
+      within(within(agents).getByRole('row', { name: /Billing bot/ })).getByText(copy.activeNow, {
+        exact: false,
+      }),
+    ).toBeInTheDocument()
+  })
+
+  it('holds the traffic still, at each road’s middle, when motion is reduced', async () => {
+    vi.stubGlobal(
+      'matchMedia',
+      (query: string) =>
+        ({
+          matches: query === '(prefers-reduced-motion: reduce)',
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        }) as unknown as MediaQueryList,
+    )
+    try {
+      serveTown(false, [], ['billing'])
+      renderApp('/town')
+      const drawing = await map()
+      await waitFor(() => expect(drawing.querySelectorAll('[data-traffic]')).toHaveLength(2))
+      expect(drawing.querySelectorAll('animateMotion')).toHaveLength(0)
+      const at = (selector: string) => {
+        const el = drawing.querySelector(selector)
+        return [Number(el?.getAttribute('cx')), Number(el?.getAttribute('cy'))]
+      }
+      for (const road of ['billing->stripe', 'billing->zendesk']) {
+        const [fx = 0, fy = 0] = at(`[data-road-end="${road}:from"]`)
+        const [tx = 0, ty = 0] = at(`[data-road-end="${road}:to"]`)
+        const [dx = 0, dy = 0] = at(`[data-traffic="${road}"] circle`)
+        expect(dx).toBeCloseTo((fx + tx) / 2, 1)
+        expect(dy).toBeCloseTo((fy + ty) / 2, 1)
+      }
+      const legend = screen.getByRole('list', { name: copy.legend.label })
+      expect(within(legend).getByText(copy.legend.traffic.still)).toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('pauses the traffic on request (WCAG 2.2.2), and starts it again', async () => {
+    serveTown(false, [], ['billing'])
+    renderApp('/town')
+    const drawing = await map()
+    await waitFor(() => expect(drawing.querySelectorAll('animateMotion')).toHaveLength(4))
+    const pause = screen.getByRole('button', { name: copy.legend.pause })
+    expect(pause).toHaveAttribute('aria-pressed', 'false')
+    await userEvent.click(pause)
+    expect(pause).toHaveAttribute('aria-pressed', 'true')
+    expect(drawing.querySelectorAll('animateMotion')).toHaveLength(0)
+    expect(drawing.querySelectorAll('[data-traffic] circle[cx]')).toHaveLength(2)
+    await userEvent.click(pause)
+    expect(drawing.querySelectorAll('animateMotion')).toHaveLength(4)
+  })
+
+  it('asks again every few seconds, and stops the traffic when the request ends', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      serveTown(false, [], ['billing'])
+      renderApp('/town')
+      const drawing = await map()
+      await waitFor(() => expect(drawing.querySelectorAll('[data-traffic]')).toHaveLength(2))
+      serveTown(false, [], [])
+      await act(() => vi.advanceTimersByTimeAsync(ACTIVE_POLL_MS))
+      await waitFor(() => expect(drawing.querySelectorAll('[data-traffic]')).toHaveLength(0))
+      expect(
+        within(drawing)
+          .getByRole('button', { name: /^Billing bot,/ })
+          .getAttribute('aria-label'),
+      ).not.toContain('active now')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

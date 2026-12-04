@@ -29,7 +29,9 @@ function AgentCard({ agent, town }: { agent: TownAgent; town: Town }) {
       <h2 className="text-base font-semibold">
         <AgentLinkTo id={agent.id}>{agent.label}</AgentLinkTo>
       </h2>
-      <p className="text-muted-foreground">{`${copy.details.agent} · ${status}`}</p>
+      <p className="text-muted-foreground">
+        {[copy.details.agent, status, ...(agent.active ? [copy.activeNow] : [])].join(' · ')}
+      </p>
       {does ? <p>{does}</p> : null}
       <dl className="flex flex-col gap-1">
         <Fact term={copy.details.uses}>

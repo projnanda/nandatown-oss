@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  activeAgentIds,
   buildTown,
   isNew,
   type AgentInput,
@@ -134,6 +135,44 @@ describe('buildTown', () => {
       ['pending', 'pending', []],
     ])
     expect([t.pendingAgents, t.failedAgents, t.links]).toEqual([1, 1, 0])
+  })
+
+  it('finds the agent behind a running flow by id, or by a name only one agent has', () => {
+    const agents = [
+      agent('a1', { name: 'writer' }),
+      agent('a2', { name: 'twin' }),
+      agent('a3', { name: 'twin' }),
+    ]
+    expect(
+      [
+        ...activeAgentIds(
+          [
+            { root_agent_id: 'a1', root_agent_name: 'writer' },
+            { root_agent_id: null, root_agent_name: 'writer' },
+            { root_agent_id: null, root_agent_name: 'twin' },
+            { root_agent_id: null, root_agent_name: 'stranger' },
+            { root_agent_id: 'gone', root_agent_name: null },
+          ],
+          agents,
+        ),
+      ].toSorted(),
+    ).toEqual(['a1'])
+    expect([
+      ...activeAgentIds([{ root_agent_id: null, root_agent_name: 'writer' }], agents),
+    ]).toEqual(['a1'])
+    // An id the viewer cannot see may be another agent that shares the name: never fall back to it.
+    expect([
+      ...activeAgentIds([{ root_agent_id: 'gone', root_agent_name: 'writer' }], agents),
+    ]).toEqual([])
+  })
+
+  it('marks the agents handling a request right now', () => {
+    const t = town({ agents: [agent('busy'), agent('quiet')], active: new Set(['busy']) })
+    expect(t.agents.map((a) => [a.id, a.active])).toEqual([
+      ['busy', true],
+      ['quiet', false],
+    ])
+    expect(town({ agents: [agent('x')] }).agents[0]?.active).toBe(false)
   })
 
   it('marks new agents and services and counts them', () => {

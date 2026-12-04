@@ -24,6 +24,7 @@ const agent = (id: string, serviceIds: string[] = []): TownAgent => ({
   createdAt: null,
   isNew: false,
   services: 'listed',
+  active: false,
   serviceIds,
 })
 const service = (
@@ -127,6 +128,17 @@ describe('layoutTown', () => {
         .map((b) => [a.key, b.key]),
     )
     expect(clashes).toEqual([])
+  })
+
+  it('knows the middle of each road, between its two ends', () => {
+    const { roads } = layoutTown(
+      town([agent('a', ['s', 't'])], [service('s', ['a']), service('t', ['a'])]),
+    )
+    // The control points are level with the ends, so the curve's middle is exactly halfway between them.
+    for (const r of roads) {
+      expect(r.mid[0]).toBeCloseTo((r.from[0] + r.to[0]) / 2, 6)
+      expect(r.mid[1]).toBeCloseTo((r.from[1] + r.to[1]) / 2, 6)
+    }
   })
 
   it('draws one road per link, from the agent’s side of the avenue to the service’s', () => {

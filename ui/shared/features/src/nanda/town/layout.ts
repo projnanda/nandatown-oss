@@ -54,6 +54,8 @@ export interface Road {
   to: Pt
   /** An SVG path: a curve from the agent's door across the avenue to the service's. */
   d: string
+  /** The curve's middle, where a still traffic dot stands under reduced motion. */
+  mid: Pt
 }
 
 export interface ViewBox {
@@ -164,10 +166,25 @@ export const captionAt = (plot: readonly Pt[]): Pt | null => {
 
 const n1 = (v: number) => v.toFixed(1)
 
-function curve(from: Pt, to: Pt) {
+/** A road's two control points: pulled halfway across, so the curve leaves and arrives level. */
+function controls(from: Pt, to: Pt): [Pt, Pt] {
   const pull = (to[0] - from[0]) / 2
-  return `M${n1(from[0])},${n1(from[1])} C${n1(from[0] + pull)},${n1(from[1])} ${n1(to[0] - pull)},${n1(to[1])} ${n1(to[0])},${n1(to[1])}`
+  return [
+    [from[0] + pull, from[1]],
+    [to[0] - pull, to[1]],
+  ]
 }
+
+function curve(from: Pt, to: Pt) {
+  const [a, b] = controls(from, to)
+  return `M${n1(from[0])},${n1(from[1])} C${n1(a[0])},${n1(a[1])} ${n1(b[0])},${n1(b[1])} ${n1(to[0])},${n1(to[1])}`
+}
+
+/**
+ * The curve's middle (t = 1/2). With each control point level with its end and pulled halfway across, the cubic's
+ * (P0 + 3 P1 + 3 P2 + P3) / 8 is exactly halfway between the ends.
+ */
+const middle = (from: Pt, to: Pt): Pt => [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2]
 
 /** The smallest box around the points, by a loop: spreading thousands of values into Math.min overflows the stack. */
 function bounds(points: readonly Pt[]) {
@@ -246,6 +263,7 @@ export function layoutTown(town: Town): TownLayout {
           from: start,
           to: end,
           d: curve(start, end),
+          mid: middle(start, end),
         },
       ]
     }),

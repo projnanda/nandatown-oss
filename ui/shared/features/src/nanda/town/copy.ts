@@ -6,8 +6,12 @@ import { NEW_WITHIN_DAYS } from './tuning'
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
+/** An agent handling a request right now; said once, everywhere. */
+const ACTIVE_NOW = 'Active now'
+
 export const copy = {
   nav: 'Town',
+  activeNow: ACTIVE_NOW,
   title: 'Town',
   description:
     'Your agent landscape: what runs as agents, which services they use, and what’s new.',
@@ -60,8 +64,15 @@ export const copy = {
   },
   /** What each building says when it is focused: what it is, then what it connects. */
   names: {
-    agent: (label: string, status: string, isNew: boolean, uses: string) =>
-      [label, 'agent', status.toLowerCase(), ...(isNew ? ['new'] : []), uses].join(', '),
+    agent: (label: string, status: string, isNew: boolean, active: boolean, uses: string) =>
+      [
+        label,
+        'agent',
+        status.toLowerCase(),
+        ...(isNew ? ['new'] : []),
+        ...(active ? [ACTIVE_NOW.toLowerCase()] : []),
+        uses,
+      ].join(', '),
     service: (label: string, kind: string, isNew: boolean, usedBy: string) =>
       [label, kind, ...(isNew ? ['new'] : []), usedBy].join(', '),
     harnesses: (n: number) =>
@@ -89,6 +100,12 @@ export const copy = {
   },
   legend: {
     label: 'Map key',
+    /** The flows list holds the viewer's own requests, so traffic is only theirs. */
+    traffic: {
+      moving: 'Moving dots: the agent is handling a request you started',
+      still: 'Dots: the agent is handling a request you started',
+    },
+    pause: 'Pause traffic',
     items: {
       running: 'Agent, running',
       idle: 'Agent, not running',
