@@ -1,5 +1,5 @@
 {
-  "description": "Python harness identity behaviour that nanda-identity must reproduce. Recorded outside this repository with scratch script record_identity.py; no Python runs in this repository or its CI (docs/NANDA_PORT.md, \"Rust only\"). Ed25519 is deterministic, so a Rust signature equal to the recorded one is one Python verifies, and the reverse.",
+  "description": "Python harness identity behaviour that nanda-identity must reproduce. Recorded once, outside this repository; no Python runs in this repository or its CI (docs/NANDA_PORT.md, \"Rust only\"). Ed25519 is deterministic, so a Rust signature equal to the recorded one is one Python verifies, and the reverse.",
   "source": {
     "repository": "projnanda/nandatown",
     "commit": "09317903cd7e33ec2a79b88af447b5403c6d2054",
@@ -12,6 +12,10 @@
   },
   "recorded_on": "2026-12-04",
   "files": {
+    "ed25519_edges.jsonl": {
+      "sha256": "31094c046bddcc7b393e48dc0a1d3fd894249ad6eddd44aa2e2ae1385f1e0599",
+      "how": "40 of 442 Ed25519 edge vectors crafted in review (S >= L, non-canonical and small-order public keys, mixed-order keys and R), with verify verdicts from the pinned environment's cryptography 50.0.2 (OpenSSL 4.0.3). Messages are raw bytes in hex. They pin the verifier's strictness, so a change of Ed25519 library cannot quietly change which signatures pass."
+    },
     "grants.jsonl": {
       "sha256": "e2afe2c0a78b6a227caad39e4a0a2f78393e840d3ff45f7a551f39cdf87a2ccc",
       "how": "identity_portable.verify_grant on 30 grants, each changed to fail one check (re-signed so earlier checks pass); outcome is ok, the IdentityError message, or the exception type where Python crashes."
@@ -23,6 +27,10 @@
     "make_grant.jsonl": {
       "sha256": "6120a9a40d1160ae9b6f07a87ba956753e59ef232da0190603d560777961c8b6",
       "how": "The shape of Keystore.make_grant's output for three permission lists (its session key is random, so the shape, not the bytes)."
+    },
+    "make_grant_bytes.jsonl": {
+      "sha256": "de9978fc92fb4779b81db6e9dc3ed13ee3cbac2f07dbe61b00d73bbf93aacd49",
+      "how": "Keystore.make_grant's exact output for 4 permission lists, lifetimes and clocks, with generate() fed fixed seeds: the canonical grant, its signature, the session key, and the bundle's key order."
     },
     "proofs.jsonl": {
       "sha256": "d4807e993ffe3528a0ac4d640e4e5660bbf815249ffb074334e34169e4adebe8",
@@ -43,6 +51,17 @@
       "python": "crashes with KeyError, TypeError or AttributeError (not IdentityError)",
       "rust": "refuses with an IdentityError",
       "why": "Each needs a grant the pinned controller signed in that broken shape; refusing is the safe reading, and a crash is no contract to keep."
+    },
+    {
+      "input": "a grant field holding a lone surrogate escape such as \"\\ud800\"",
+      "python": "parses it, then refuses: grant signature does not verify",
+      "rust": "refuses earlier: the JSON does not parse (nanda-records rejects lone surrogates)",
+      "why": "Both refuse; only the stage differs, which a caller sees as a malformed request rather than a rejected grant."
     }
-  ]
+  ],
+  "recording": {
+    "seeds": "Every key is the 32-byte seed sha256(\"nanda-identity:<label>\"), in hex, with labels key-0 .. key-39 (ids, signatures, verify, proofs, grants), make-grant-controller and make-grant-session-0 .. make-grant-session-3 (make_grant_bytes).",
+    "calls": "ids: identity_portable._agent_id(public_hex). signatures: _sign(private_hex, payload) and records.canonical_json(payload) for keys key-0 .. key-7. verify: verify_signature(public, payload, signature) on base key key-0, other key key-1. proofs: session_proof(key-10 .. key-13, run, name). grants: verify_grant(grant, signature, controller key-20, run, name, proof, now) with session key key-21, base issued_at 1764712345.25, each case changed and re-signed by key-20 unless the case is about the signature. make_grant: Keystore.make_grant shape in a temporary keystore. make_grant_bytes: Keystore.make_grant with identity_portable.Ed25519PrivateKey replaced by a class whose generate() returns the make-grant seeds in order (controller first, then one session key per grant).",
+    "recorders": "The recorder scripts (record_identity.py, record_identity_grants.py) are kept outside this repository, since it holds no Python. Their durable home is still to be decided; until then, the seeds and calls above are enough to record the same rows again."
+  }
 }

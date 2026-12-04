@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn debug_never_shows_the_private_seed() {
-        let key = SigningKey::generate();
+        let key = SigningKey::generate().expect("a key");
         let shown = format!("{key:?}");
         assert!(shown.contains(&key.public_hex()));
         assert!(!shown.contains(&key.private_hex()));
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn a_key_round_trips_through_its_hex() {
-        let key = SigningKey::generate();
+        let key = SigningKey::generate().expect("a key");
         let again = SigningKey::from_private_hex(&key.private_hex()).expect("its own hex");
         assert_eq!(again.public_hex(), key.public_hex());
     }
@@ -116,9 +116,38 @@ mod tests {
 
     #[test]
     fn two_generated_keys_differ() {
-        assert_ne!(
-            SigningKey::generate().public_hex(),
-            SigningKey::generate().public_hex()
-        );
+        let key = || SigningKey::generate().expect("a key");
+        assert_ne!(key().public_hex(), key().public_hex());
+    }
+
+    /// 40 Ed25519 edge vectors with the pinned environment's verdicts (tests/reference/ed25519_edges.jsonl): S at
+    /// or above the group order, non-canonical and small-order public keys, mixed-order keys and R. They pin the
+    /// verifier's strictness, so a change of library cannot quietly change which signatures pass.
+    #[test]
+    fn edge_signatures_get_the_pinned_verdicts() {
+        use nanda_records::pyjson::parse;
+        let text = include_str!("../tests/reference/ed25519_edges.jsonl");
+        let field = |row: &Value, key: &str| match row {
+            Value::Object(o) => o.get(key).cloned().expect("field"),
+            _ => panic!("a row is an object"),
+        };
+        let mut checked = 0;
+        for line in text.lines() {
+            let row = parse(line).expect("reference line");
+            let s = |key| match field(&row, key) {
+                Value::Str(s) => s,
+                other => panic!("{key} is not a string: {other:?}"),
+            };
+            let message = from_hex(&s("message")).expect("hex message");
+            let expected = field(&row, "valid") == Value::Bool(true);
+            assert_eq!(
+                verify_message(&s("public"), &message, &s("signature")),
+                expected,
+                "{}",
+                s("case")
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 40);
     }
 }

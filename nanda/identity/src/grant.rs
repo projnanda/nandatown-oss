@@ -147,9 +147,40 @@ mod tests {
     use super::*;
 
     fn issued() -> (SigningKey, IssuedGrant) {
-        let controller = SigningKey::generate();
-        let grant = make_grant(&controller, "run-1", None, GRANT_TTL_SECONDS, 1000.5);
+        let controller = SigningKey::generate().expect("a key");
+        let grant =
+            make_grant(&controller, "run-1", None, GRANT_TTL_SECONDS, 1000.5).expect("a grant");
         (controller, grant)
+    }
+
+    #[test]
+    fn debug_never_shows_the_session_key() {
+        let (_, g) = issued();
+        let shown = format!("{g:?}");
+        assert!(!shown.contains(&g.session_private));
+        assert!(shown.contains(&g.grant_signature));
+    }
+
+    #[test]
+    fn refuses_a_grant_with_no_real_clock_or_lifetime() {
+        let controller = SigningKey::generate().expect("a key");
+        let make = |ttl, now| make_grant(&controller, "r", None, ttl, now).map(|_| ());
+        let clock = Err(IdentityError::BadRequest("the clock must be a finite time"));
+        let lifetime = Err(IdentityError::BadRequest(
+            "a grant must last a finite, positive time",
+        ));
+        assert_eq!(make(60.0, f64::NAN), clock);
+        assert_eq!(make(f64::INFINITY, 1.0), lifetime);
+        assert_eq!(make(0.0, 1.0), lifetime);
+        assert_eq!(make(-5.0, 1.0), lifetime);
+    }
+
+    #[test]
+    fn a_bundle_that_is_not_a_grant_bundle_is_refused() {
+        assert_eq!(
+            IssuedGrant::from_value(&Value::Null).map(|_| ()),
+            Err(IdentityError::BadBundle)
+        );
     }
 
     #[test]
