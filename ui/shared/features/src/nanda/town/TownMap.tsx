@@ -8,7 +8,8 @@
  * dashes with a dot at each end (so a road running behind a building still shows where it lands), the names (each on
  * its own roof), the quarters' captions and the keyboard focus ring.
  */
-import { useId, useRef } from 'react'
+import { useId, useRef, useState } from 'react'
+import { useMediaQuery } from '@nasiko/ui/lib/useMediaQuery'
 import { copy } from './copy'
 import { HARNESSES, layoutTown, type Placed, type TownLayout } from './layout'
 import { MapBuilding } from './MapBuilding'
@@ -95,7 +96,7 @@ function Buildings({
   ))
 }
 
-function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
+function Drawing({ town, layout, still }: { town: Town; layout: TownLayout; still: boolean }) {
   const svg = useRef<SVGSVGElement>(null)
   const helpId = useId()
   const pick = useMapSelection(readingOrder(town, layout.buildings), layout.buildings, svg)
@@ -126,7 +127,13 @@ function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
           <RoadsUnder roads={layout.roads} lights={lights} />
           <Buildings town={town} buildings={layout.buildings} lights={lights} pick={pick} />
           <RoadsOver roads={layout.roads} lights={lights} />
-          <Traffic roads={layout.roads} town={town} lights={lights} />
+          <Traffic
+            roads={layout.roads}
+            buildings={layout.buildings}
+            town={town}
+            lights={lights}
+            still={still}
+          />
           <Labels buildings={layout.buildings} name={label} lights={lights} onPick={pick.pick} />
           <Captions layout={layout} />
           <FocusRing building={layout.buildings.find((b) => b.key === pick.current)} />
@@ -138,10 +145,16 @@ function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
 }
 
 export function TownMap({ town }: { town: Town }) {
+  // Traffic holds still under reduced motion, or when the viewer pauses it (WCAG 2.2.2).
+  const reduced = useMediaQuery('(prefers-reduced-motion: reduce)', false)
+  const [paused, setPaused] = useState(false)
   return (
     <figure className="flex flex-col gap-3">
-      <Drawing town={town} layout={layoutTown(town)} />
-      <TownLegend />
+      <Drawing town={town} layout={layoutTown(town)} still={reduced || paused} />
+      <TownLegend
+        still={reduced || paused}
+        pause={reduced ? null : { paused, toggle: () => setPaused((was) => !was) }}
+      />
     </figure>
   )
 }

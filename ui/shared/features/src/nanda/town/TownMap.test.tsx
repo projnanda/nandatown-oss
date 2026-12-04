@@ -507,7 +507,9 @@ describe('Town map', () => {
       await act(() => vi.advanceTimersByTimeAsync(ACTIVE_POLL_MS))
       await waitFor(() => expect(drawing.querySelectorAll('[data-traffic]')).toHaveLength(0))
       expect(
-        within(drawing).getByRole('button', { name: /^Billing bot,/ }).getAttribute('aria-label'),
+        within(drawing)
+          .getByRole('button', { name: /^Billing bot,/ })
+          .getAttribute('aria-label'),
       ).not.toContain('active now')
     } finally {
       vi.useRealTimers()

@@ -58,7 +58,7 @@ export function AgentsTable({ town }: { town: Town }) {
               <TableCell>
                 {[
                   STATUS[displayStatus(a.status, a.harness)].label,
-                  ...(a.active ? [copy.agents.activeNow] : []),
+                  ...(a.active ? [copy.activeNow] : []),
                 ].join(' · ')}
               </TableCell>
               <TableCell className="whitespace-normal">

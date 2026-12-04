@@ -56,7 +56,7 @@ export function RoadsOver({ roads, lights }: { roads: readonly Road[]; lights: L
   const end = (r: Road, at: Pt, side: string) => (
     <circle
       key={`${r.key}:${side}`}
-      data-road-end=""
+      data-road-end={`${r.key}:${side}`}
       cx={at[0]}
       cy={at[1]}
       r={2.5}

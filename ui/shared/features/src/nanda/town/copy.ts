@@ -6,8 +6,12 @@ import { NEW_WITHIN_DAYS } from './tuning'
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
+/** An agent handling a request right now; said once, everywhere. */
+const ACTIVE_NOW = 'Active now'
+
 export const copy = {
   nav: 'Town',
+  activeNow: ACTIVE_NOW,
   title: 'Town',
   description:
     'Your agent landscape: what runs as agents, which services they use, and what’s new.',
@@ -66,7 +70,7 @@ export const copy = {
         'agent',
         status.toLowerCase(),
         ...(isNew ? ['new'] : []),
-        ...(active ? ['active now'] : []),
+        ...(active ? [ACTIVE_NOW.toLowerCase()] : []),
         uses,
       ].join(', '),
     service: (label: string, kind: string, isNew: boolean, usedBy: string) =>
@@ -91,12 +95,17 @@ export const copy = {
     usedBy: 'Used by',
     added: 'Added',
     agent: 'Agent',
-    activeNow: 'Active now',
     harnesses: (n: number) =>
       `${n === 1 ? 'This coding harness brings' : `These ${n} coding harnesses bring`} their own MCP setup, so they use no gateway services. The Table view lists each one.`,
   },
   legend: {
     label: 'Map key',
+    /** The flows list holds the viewer's own requests, so traffic is only theirs. */
+    traffic: {
+      moving: 'Moving dots: the agent is handling a request you started',
+      still: 'Dots: the agent is handling a request you started',
+    },
+    pause: 'Pause traffic',
     items: {
       running: 'Agent, running',
       idle: 'Agent, not running',
@@ -106,14 +115,11 @@ export const copy = {
       alwaysOn: 'Always on, for every deployed agent',
       road: 'Road: the agent uses the service; a dot marks where it lands',
       unused: 'Faint, dashed roof: no agent uses it yet',
-      traffic: 'Moving dots: the agent is handling a request right now',
       flag: `Flag: new in the last ${NEW_WITHIN_DAYS} days`,
     },
   },
   agents: {
     heading: 'Agents',
-    /** After the status, for an agent handling a request right now. */
-    activeNow: 'Active now',
     caption: 'Agents: what runs as an agent, and the services each one uses',
     columns: {
       agent: 'Agent',

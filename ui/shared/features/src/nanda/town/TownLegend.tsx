@@ -2,6 +2,7 @@
  * The Town map's key: every colour and mark it draws, in words (DESIGN.md: never a value by colour alone).
  */
 import { Swatch } from '@nasiko/ui/composites/chart-marks'
+import { Button } from '@nasiko/ui/primitives/button'
 import { copy } from './copy'
 import { TONES, type Tone } from './tones'
 
@@ -17,7 +18,14 @@ const FlagMark = () => (
   </svg>
 )
 
-export function TownLegend() {
+/** Whether traffic moves, and the viewer's pause control (absent under reduced motion, where it never moves). */
+export function TownLegend({
+  still,
+  pause,
+}: {
+  still: boolean
+  pause: { paused: boolean; toggle: () => void } | null
+}) {
   const { items } = copy.legend
   const tone = (t: Tone, text: string) => (
     <Item key={t}>
@@ -56,7 +64,18 @@ export function TownLegend() {
           className="size-2 shrink-0 rounded-full"
           style={{ background: TONES.running.edge }}
         />
-        {items.traffic}
+        {still ? copy.legend.traffic.still : copy.legend.traffic.moving}
+        {pause ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-pressed={pause.paused}
+            onClick={pause.toggle}
+            className="h-6 px-2 text-xs"
+          >
+            {copy.legend.pause}
+          </Button>
+        ) : null}
       </Item>
       <Item>
         <FlagMark />
