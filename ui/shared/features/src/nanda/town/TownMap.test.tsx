@@ -291,10 +291,10 @@ describe('Town map', () => {
     renderApp('/town')
     const drawing = await map()
     await userEvent.click(within(drawing).getByText('Billing bot'))
-    expect(within(drawing).getByRole('button', { name: /^Billing bot,/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
+    const billing = within(drawing).getByRole('button', { name: /^Billing bot,/ })
+    expect(billing).toHaveAttribute('aria-pressed', 'true')
+    // Focus follows, so the arrow keys carry on from there.
+    expect(billing).toHaveFocus()
   })
 
   it('reads each building once: drawn names and captions are hidden, the card is not live', async () => {
@@ -349,5 +349,44 @@ describe('Town map', () => {
     )
     expect(drawing.contains(document.activeElement)).toBe(true)
     expect(document.activeElement).toHaveAttribute('role', 'button')
+  })
+
+  it('leaves focus where the user moved it when the map redraws', async () => {
+    serveTown()
+    const { queryClient } = renderApp('/town')
+    const drawing = await map()
+    act(() => within(drawing).getByRole('button', { name: /^support,/ }).focus())
+    const tableTab = screen.getByRole('tab', { name: copy.views.table })
+    act(() => tableTab.focus())
+    serveTown(false, ['support'])
+    await act(() => queryClient.invalidateQueries())
+    await waitFor(() =>
+      expect(within(drawing).queryByRole('button', { name: /^support,/ })).toBeNull(),
+    )
+    expect(tableTab).toHaveFocus()
+  })
+
+  it('says a service is used by "at least" its users when some reads failed', async () => {
+    serveTown()
+    server.use(
+      http.get('/api/mcp/agents/support/my-connections', () =>
+        HttpResponse.json({ error: 'boom' }, { status: 500 }),
+      ),
+    )
+    renderApp('/town')
+    const drawing = await map()
+    expect(
+      await within(drawing).findByRole('button', {
+        name: 'Zendesk, MCP server, used by at least 1 agent',
+      }),
+    ).toBeInTheDocument()
+  })
+
+  it('tells a screen reader when nothing is selected', async () => {
+    serveTown()
+    renderApp('/town')
+    await map()
+    const details = screen.getByRole('region', { name: copy.details.label })
+    expect(within(details).getByText(copy.details.nothing)).toBeInTheDocument()
   })
 })
