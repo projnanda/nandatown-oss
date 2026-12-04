@@ -5,11 +5,11 @@
 use std::path::Path;
 
 use nanda_identity::{
-    agent_id, make_grant, session_proof, sign, verify_grant, verify_signature, SigningKey,
-    GRANT_TTL_SECONDS,
+    GRANT_TTL_SECONDS, SigningKey, agent_id, make_grant, session_proof, sign, verify_grant,
+    verify_signature,
 };
 use nanda_records::canonical_json;
-use nanda_records::pyjson::{parse, Value};
+use nanda_records::pyjson::{Value, parse};
 
 /// A reference file's rows, each read as Python's json.loads would (NaN and Infinity included).
 fn rows(name: &str) -> Vec<Value> {
@@ -106,11 +106,7 @@ fn verify_signature_agrees_with_python_on_every_case() {
         .iter()
         .filter(|r| {
             let expected = matches!(get(r, "valid"), Value::Bool(true));
-            let got = verify_signature(
-                text(r, "public"),
-                get(r, "payload"),
-                text(r, "signature"),
-            );
+            let got = verify_signature(text(r, "public"), get(r, "payload"), text(r, "signature"));
             got != expected
         })
         .map(|r| text(r, "case").to_owned())
@@ -121,8 +117,12 @@ fn verify_signature_agrees_with_python_on_every_case() {
 #[test]
 fn session_proofs_are_byte_identical_to_pythons() {
     for r in rows("proofs.jsonl") {
-        let proof = session_proof(text(&r, "session_private"), text(&r, "run_id"), text(&r, "name"))
-            .expect("valid key");
+        let proof = session_proof(
+            text(&r, "session_private"),
+            text(&r, "run_id"),
+            text(&r, "name"),
+        )
+        .expect("valid key");
         assert_eq!(proof, text(&r, "proof"), "proof for {:?}", text(&r, "name"));
     }
 }
@@ -176,7 +176,13 @@ fn make_grant_has_pythons_shape_and_verifies() {
             .as_ref()
             .map(|p| p.iter().map(String::as_str).collect());
         let controller = SigningKey::generate();
-        let issued = make_grant(&controller, "run-9", asked.as_deref(), GRANT_TTL_SECONDS, NOW);
+        let issued = make_grant(
+            &controller,
+            "run-9",
+            asked.as_deref(),
+            GRANT_TTL_SECONDS,
+            NOW,
+        );
         let Value::Object(grant) = &issued.grant else {
             panic!("a grant is an object")
         };
@@ -187,8 +193,14 @@ fn make_grant_has_pythons_shape_and_verifies() {
             strings(grant.get("permissions").expect("permissions")),
             strings(get(&r, "permissions"))
         );
-        assert_eq!(number(grant.get("issued_at").expect("issued_at")), number(get(&r, "issued_at")));
-        assert_eq!(number(grant.get("expires_at").expect("expires_at")), number(get(&r, "expires_at")));
+        assert_eq!(
+            number(grant.get("issued_at").expect("issued_at")),
+            number(get(&r, "issued_at"))
+        );
+        assert_eq!(
+            number(grant.get("expires_at").expect("expires_at")),
+            number(get(&r, "expires_at"))
+        );
         assert_eq!(
             grant.get("agent_id"),
             Some(&Value::Str(agent_id(&controller.public_hex())))
