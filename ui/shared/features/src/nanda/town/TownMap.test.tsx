@@ -13,7 +13,7 @@ import { copy } from './copy'
 
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString()
 
-function serveTown(pending = false) {
+function serveTown(pending = false, drop: readonly string[] = []) {
   const agent = (id: string, over: Record<string, unknown> = {}) => ({
     id,
     name: id,
@@ -44,11 +44,13 @@ function serveTown(pending = false) {
   }
   server.use(
     http.get('/api/agents', () =>
-      HttpResponse.json([
-        agent('billing', { display_name: 'Billing bot', created_at: daysAgo(2) }),
-        agent('support', { status: 'parked' }),
-        agent('coder', { is_coding_agent: true }),
-      ]),
+      HttpResponse.json(
+        [
+          agent('billing', { display_name: 'Billing bot', created_at: daysAgo(2) }),
+          agent('support', { status: 'parked' }),
+          agent('coder', { is_coding_agent: true }),
+        ].filter((a) => !drop.includes(a.id)),
+      ),
     ),
     http.get('/api/mcp/connectors', () =>
       HttpResponse.json({
@@ -241,7 +243,7 @@ describe('Town map', () => {
     expect(within(details).getByText(copy.details.harnesses(1))).toBeInTheDocument()
   })
 
-  it('is one tab stop: arrows move between buildings, Enter selects, Escape clears', async () => {
+  it('is one tab stop: Tab enters and leaves, arrows follow the screen, Enter and Space select', async () => {
     serveTown()
     renderApp('/town')
     const drawing = await map()
@@ -249,23 +251,99 @@ describe('Town map', () => {
     expect(buttons.filter((b) => b.getAttribute('tabindex') === '0')).toHaveLength(1)
     const first = within(drawing).getByRole('button', { name: /^Billing bot,/ })
     expect(first).toHaveAttribute('tabindex', '0')
-    act(() => first.focus())
 
-    await userEvent.keyboard('{ArrowRight}')
+    // From the Map tab, Tab reaches the map's one tab stop (the tab panel may take one on the way).
+    act(() => screen.getByRole('tab', { name: copy.views.map }).focus())
+    for (let presses = 0; presses < 2 && !drawing.contains(document.activeElement); presses += 1)
+      await userEvent.tab()
+    expect(first).toHaveFocus()
+
+    // support stands down-left of Billing bot: the only building to its left.
+    await userEvent.keyboard('{ArrowLeft}')
     const support = within(drawing).getByRole('button', { name: /^support,/ })
     expect(support).toHaveFocus()
     expect(support).toHaveAttribute('tabindex', '0')
     expect(first).toHaveAttribute('tabindex', '-1')
     await userEvent.keyboard('{Enter}')
     expect(support).toHaveAttribute('aria-pressed', 'true')
+    await userEvent.keyboard(' ')
+    expect(support).toHaveAttribute('aria-pressed', 'false')
+
+    // Keys with a modifier belong to the browser (Alt+Left is Back).
+    await userEvent.keyboard('{Alt>}{ArrowRight}{/Alt}')
+    expect(support).toHaveFocus()
 
     await userEvent.keyboard('{End}')
-    expect(within(drawing).getByRole('button', { name: /^Zendesk,/ })).toHaveFocus()
+    const zendesk = within(drawing).getByRole('button', { name: /^Zendesk,/ })
+    expect(zendesk).toHaveFocus()
+    await userEvent.keyboard('{Enter}')
     await userEvent.keyboard('{Escape}')
     expect(within(drawing).queryAllByRole('button', { pressed: true })).toHaveLength(0)
     await userEvent.keyboard('{Home}')
     expect(first).toHaveFocus()
-    await userEvent.keyboard('{ArrowLeft}')
-    expect(first).toHaveFocus()
+
+    await userEvent.tab()
+    expect(drawing.contains(document.activeElement)).toBe(false)
+  })
+
+  it('selects the building a name belongs to when the name is clicked', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    await userEvent.click(within(drawing).getByText('Billing bot'))
+    expect(within(drawing).getByRole('button', { name: /^Billing bot,/ })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+  })
+
+  it('reads each building once: drawn names and captions are hidden, the card is not live', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    expect(within(drawing).getByText('Billing bot').closest('g')).toHaveAttribute(
+      'aria-hidden',
+      'true',
+    )
+    expect(within(drawing).getByText(copy.map.agents).closest('g')).toHaveAttribute(
+      'aria-hidden',
+      'true',
+    )
+    expect(screen.getByRole('region', { name: copy.details.label })).not.toHaveAttribute(
+      'aria-live',
+    )
+  })
+
+  it('keeps the agents an always-on service serves bright, and the service for each agent', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    await userEvent.click(within(drawing).getByRole('button', { name: /^Workspace,/ }))
+    expect(drawing.querySelector('[data-building="agent:billing"]')).not.toHaveAttribute(
+      'data-dimmed',
+    )
+    expect(drawing.querySelector('[data-building="agent:support"]')).not.toHaveAttribute(
+      'data-dimmed',
+    )
+    expect(drawing.querySelector('[data-building="harnesses"]')).toHaveAttribute('data-dimmed')
+
+    await userEvent.click(within(drawing).getByRole('button', { name: /^Billing bot,/ }))
+    expect(drawing.querySelector('[data-building="service:workspace"]')).not.toHaveAttribute(
+      'data-dimmed',
+    )
+  })
+
+  it('keeps keyboard focus in the map when the focused building goes away', async () => {
+    serveTown()
+    const { queryClient } = renderApp('/town')
+    const drawing = await map()
+    act(() => within(drawing).getByRole('button', { name: /^support,/ }).focus())
+    serveTown(false, ['support'])
+    await act(() => queryClient.invalidateQueries())
+    await waitFor(() =>
+      expect(within(drawing).queryByRole('button', { name: /^support,/ })).toBeNull(),
+    )
+    expect(drawing.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toHaveAttribute('role', 'button')
   })
 })
