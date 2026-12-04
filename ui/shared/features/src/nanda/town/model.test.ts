@@ -160,6 +160,10 @@ describe('buildTown', () => {
     expect([
       ...activeAgentIds([{ root_agent_id: null, root_agent_name: 'writer' }], agents),
     ]).toEqual(['a1'])
+    // An id the viewer cannot see may be another agent that shares the name: never fall back to it.
+    expect([
+      ...activeAgentIds([{ root_agent_id: 'gone', root_agent_name: 'writer' }], agents),
+    ]).toEqual([])
   })
 
   it('marks the agents handling a request right now', () => {

@@ -134,9 +134,10 @@ describe('layoutTown', () => {
     const { roads } = layoutTown(
       town([agent('a', ['s', 't'])], [service('s', ['a']), service('t', ['a'])]),
     )
+    // The control points are level with the ends, so the curve's middle is exactly halfway between them.
     for (const r of roads) {
-      expect(r.mid[0]).toBeGreaterThan(Math.min(r.from[0], r.to[0]))
-      expect(r.mid[0]).toBeLessThan(Math.max(r.from[0], r.to[0]))
+      expect(r.mid[0]).toBeCloseTo((r.from[0] + r.to[0]) / 2, 6)
+      expect(r.mid[1]).toBeCloseTo((r.from[1] + r.to[1]) / 2, 6)
     }
   })
 
