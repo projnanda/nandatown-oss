@@ -111,17 +111,26 @@ export function Building({
   placed,
   isNew,
   unused,
+  dimmed = false,
 }: {
   placed: Placed
   isNew: boolean
   /** A service no agent uses (known only once every read is in). */
   unused: boolean
+  /** Not part of the current selection: drawn back so the selection stands out. */
+  dimmed?: boolean
 }) {
   const { tone } = placed
   const corners = ground(placed.i, placed.j, FOOT, FOOT)
   const { wall, roof } = SHAPE[tone]
   return (
-    <g data-building={placed.key} data-tone={tone} data-unused={unused ? '' : undefined}>
+    <g
+      data-building={placed.key}
+      data-tone={tone}
+      data-unused={unused ? '' : undefined}
+      data-dimmed={dimmed ? '' : undefined}
+      opacity={dimmed ? 0.3 : 1}
+    >
       <g opacity={unused ? 0.45 : 1}>
         <Box corners={corners} wall={wall} tone={tone} />
         {roof > 0 ? <Roof corners={corners} wall={wall} rise={roof} tone={tone} /> : null}
