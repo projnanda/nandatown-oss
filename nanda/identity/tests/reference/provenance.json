@@ -1,0 +1,48 @@
+{
+  "description": "Python harness identity behaviour that nanda-identity must reproduce. Recorded outside this repository with scratch script record_identity.py; no Python runs in this repository or its CI (docs/NANDA_PORT.md, \"Rust only\"). Ed25519 is deterministic, so a Rust signature equal to the recorded one is one Python verifies, and the reverse.",
+  "source": {
+    "repository": "projnanda/nandatown",
+    "commit": "09317903cd7e33ec2a79b88af447b5403c6d2054",
+    "package_version": "0.2.0",
+    "module": "src/nandatown/identity_portable.py"
+  },
+  "environment": {
+    "python": "3.12.16",
+    "cryptography": "50.0.2"
+  },
+  "recorded_on": "2026-12-04",
+  "files": {
+    "grants.jsonl": {
+      "sha256": "e2afe2c0a78b6a227caad39e4a0a2f78393e840d3ff45f7a551f39cdf87a2ccc",
+      "how": "identity_portable.verify_grant on 30 grants, each changed to fail one check (re-signed so earlier checks pass); outcome is ok, the IdentityError message, or the exception type where Python crashes."
+    },
+    "ids.jsonl": {
+      "sha256": "f7785a05351cd377f72e99a3d12578513ad8249e387389738382783e60ec9fa7",
+      "how": "identity_portable._agent_id for 40 public keys from fixed seeds and six odd strings."
+    },
+    "make_grant.jsonl": {
+      "sha256": "6120a9a40d1160ae9b6f07a87ba956753e59ef232da0190603d560777961c8b6",
+      "how": "The shape of Keystore.make_grant's output for three permission lists (its session key is random, so the shape, not the bytes)."
+    },
+    "proofs.jsonl": {
+      "sha256": "d4807e993ffe3528a0ac4d640e4e5660bbf815249ffb074334e34169e4adebe8",
+      "how": "identity_portable.session_proof for 4 session keys, runs and names."
+    },
+    "signatures.jsonl": {
+      "sha256": "2fed2ce20ddc5478da04e34b20cf1f42997683b644510e5f798271171bdfb9db",
+      "how": "identity_portable._sign for 8 keys x 13 payloads (floats, big ints, unicode, nesting, key order), with each payload's canonical_json."
+    },
+    "verify.jsonl": {
+      "sha256": "9c21bc4217381487385eba83ce66e243b3549ab4e82e9d7cba5d60eca49b6f48",
+      "how": "identity_portable.verify_signature on 16 cases, including uppercase hex, whitespace between and inside bytes, and wrong lengths."
+    }
+  },
+  "known_divergences": [
+    {
+      "input": "a grant without session_public, with a non-string session_public, or that is not an object",
+      "python": "crashes with KeyError, TypeError or AttributeError (not IdentityError)",
+      "rust": "refuses with an IdentityError",
+      "why": "Each needs a grant the pinned controller signed in that broken shape; refusing is the safe reading, and a crash is no contract to keep."
+    }
+  ]
+}
