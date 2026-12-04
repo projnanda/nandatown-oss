@@ -15,11 +15,66 @@ pub const DEFAULT_PERMISSIONS: [&str; 4] = ["join", "claim", "send", "ack"];
 pub const GRANT_TTL_SECONDS: f64 = 3600.0;
 
 /// A grant, its controller signature, and the session key's private half to hand to whoever acts in the run.
-#[derive(Debug, Clone)]
+/// `Debug` hides the session key: it is a live credential for the run.
+#[derive(Clone)]
 pub struct IssuedGrant {
     pub grant: Value,
     pub grant_signature: String,
     pub session_private: String,
+}
+
+impl std::fmt::Debug for IssuedGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedGrant")
+            .field("grant", &self.grant)
+            .field("grant_signature", &self.grant_signature)
+            .field("session_private", &"<redacted>")
+            .finish()
+    }
+}
+
+impl IssuedGrant {
+    /// The bundle as Python's `make_grant` returns it, keys in its order: `grant`, `grant_signature`,
+    /// `session_private`. A runner hands this on to whoever acts in the run.
+    pub fn to_value(&self) -> Value {
+        object([
+            ("grant", self.grant.clone()),
+            ("grant_signature", Value::Str(self.grant_signature.clone())),
+            ("session_private", Value::Str(self.session_private.clone())),
+        ])
+    }
+
+    /// A bundle read back: an object with a `grant` object and the two strings.
+    pub fn from_value(bundle: &Value) -> Result<Self, IdentityError> {
+        let Value::Object(fields) = bundle else {
+            return Err(IdentityError::BadBundle);
+        };
+        match (
+            fields.get("grant"),
+            fields.get("grant_signature"),
+            fields.get("session_private"),
+        ) {
+            (
+                Some(grant @ Value::Object(_)),
+                Some(Value::Str(signature)),
+                Some(Value::Str(session)),
+            ) => Ok(Self {
+                grant: grant.clone(),
+                grant_signature: signature.clone(),
+                session_private: session.clone(),
+            }),
+            _ => Err(IdentityError::BadBundle),
+        }
+    }
+}
+
+/// What a grant allows, once `verify_grant` has checked the whole chain: what a run's coordinator reads next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedGrant {
+    pub session_public: String,
+    pub permissions: Vec<String>,
+    pub issued_at: f64,
+    pub expires_at: f64,
 }
 
 fn object(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
@@ -40,15 +95,44 @@ fn join_payload(run_id: &str, name: &str) -> Value {
 }
 
 /// Python's `Keystore.make_grant` once the controller key is in hand: a new session key, allowed `permissions`
-/// (sorted; the defaults when None) in `run_id` from `now` for `ttl` seconds, signed by `controller`.
+/// (sorted; the defaults when None) in `run_id` from `now` for `ttl` seconds, signed by `controller`. Unlike
+/// Python, it refuses a clock or lifetime that is not a finite, positive time rather than sign one.
 pub fn make_grant(
     controller: &SigningKey,
     run_id: &str,
     permissions: Option<&[&str]>,
     ttl: f64,
     now: f64,
-) -> IssuedGrant {
-    let session = SigningKey::generate();
+) -> Result<IssuedGrant, IdentityError> {
+    make_grant_with_session(
+        controller,
+        SigningKey::generate()?,
+        run_id,
+        permissions,
+        ttl,
+        now,
+    )
+}
+
+/// `make_grant` with the session key given rather than made: for checking the output byte for byte against
+/// Python's (tests/reference/make_grant_bytes.jsonl). Use `make_grant`.
+#[doc(hidden)]
+pub fn make_grant_with_session(
+    controller: &SigningKey,
+    session: SigningKey,
+    run_id: &str,
+    permissions: Option<&[&str]>,
+    ttl: f64,
+    now: f64,
+) -> Result<IssuedGrant, IdentityError> {
+    if !now.is_finite() {
+        return Err(IdentityError::BadRequest("the clock must be a finite time"));
+    }
+    if !(ttl.is_finite() && ttl > 0.0) {
+        return Err(IdentityError::BadRequest(
+            "a grant must last a finite, positive time",
+        ));
+    }
     let mut allowed: Vec<String> = permissions
         .unwrap_or(&DEFAULT_PERMISSIONS)
         .iter()
@@ -68,11 +152,11 @@ pub fn make_grant(
         ("expires_at", Value::Float(now + ttl)),
     ]);
     let grant_signature = controller.sign(&grant);
-    IssuedGrant {
+    Ok(IssuedGrant {
         grant,
         grant_signature,
         session_private: session.private_hex(),
-    }
+    })
 }
 
 /// Python's `session_proof`: the session key's signature over joining `run_id` as `name`.
@@ -99,9 +183,23 @@ fn timestamp(value: Option<&Value>, field: &'static str) -> Result<f64, Identity
     }
 }
 
-/// Python's `verify_grant`: Ok only if the whole chain holds. The pinned controller signed this grant, for this
-/// run, with a list of permission names, and it has not expired at `now`; and whoever joins as `name` holds the
-/// grant's session key. The checks run in Python's order, so each refusal is the one Python gives.
+/// The permission names, if `value` is a list of names.
+fn permission_names(value: Option<&Value>) -> Option<Vec<String>> {
+    let Some(Value::Array(items)) = value else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|p| match p {
+            Value::Str(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Python's `verify_grant`: the grant's terms, but only if the whole chain holds. The pinned controller signed this
+/// grant, for this run, with a list of permission names, and it has not expired at `now`; and whoever joins as
+/// `name` holds the grant's session key. The checks run in Python's order, so each refusal is the one Python gives.
 pub fn verify_grant(
     grant: &Value,
     grant_signature: &str,
@@ -110,7 +208,7 @@ pub fn verify_grant(
     name: &str,
     proof: &str,
     now: f64,
-) -> Result<(), IdentityError> {
+) -> Result<VerifiedGrant, IdentityError> {
     if !now.is_finite() {
         return Err(IdentityError::VerifierClock);
     }
@@ -120,11 +218,9 @@ pub fn verify_grant(
     if !matches!(fields.get("run_id"), Some(Value::Str(r)) if r == run_id) {
         return Err(IdentityError::DifferentRun);
     }
-    match fields.get("permissions") {
-        Some(Value::Array(items)) if items.iter().all(|p| matches!(p, Value::Str(_))) => {}
-        _ => return Err(IdentityError::Permissions),
-    }
-    timestamp(fields.get("issued_at"), "issued_at")?;
+    let permissions =
+        permission_names(fields.get("permissions")).ok_or(IdentityError::Permissions)?;
+    let issued_at = timestamp(fields.get("issued_at"), "issued_at")?;
     let expires_at = timestamp(fields.get("expires_at"), "expires_at")?;
     if now > expires_at {
         return Err(IdentityError::Expired);
@@ -139,7 +235,12 @@ pub fn verify_grant(
     if !verify_signature(session_public, &join_payload(run_id, name), proof) {
         return Err(IdentityError::SessionProof);
     }
-    Ok(())
+    Ok(VerifiedGrant {
+        session_public: session_public.clone(),
+        permissions,
+        issued_at,
+        expires_at,
+    })
 }
 
 #[cfg(test)]
@@ -198,8 +299,13 @@ mod tests {
                 now,
             )
         };
-        assert_eq!(check(1001.0), Ok(()));
-        assert_eq!(check(1000.5 + GRANT_TTL_SECONDS), Ok(()));
+        let terms = check(1001.0).expect("a fresh grant verifies");
+        assert_eq!(terms.permissions, ["ack", "claim", "join", "send"]);
+        assert_eq!(
+            (terms.issued_at, terms.expires_at),
+            (1000.5, 1000.5 + GRANT_TTL_SECONDS)
+        );
+        assert!(check(1000.5 + GRANT_TTL_SECONDS).is_ok());
         assert_eq!(
             check(1000.5 + GRANT_TTL_SECONDS + 0.001),
             Err(IdentityError::Expired)

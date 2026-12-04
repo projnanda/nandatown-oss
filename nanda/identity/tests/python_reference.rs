@@ -22,7 +22,12 @@ fn rows(name: &str, count: usize) -> Vec<Value> {
         .lines()
         .map(|line| parse(line).expect("reference line parses"))
         .collect();
-    assert_eq!(rows.len(), count, "{name} has {} rows, not {count}", rows.len());
+    assert_eq!(
+        rows.len(),
+        count,
+        "{name} has {} rows, not {count}",
+        rows.len()
+    );
     rows
 }
 
@@ -76,7 +81,8 @@ fn permissions_in(row: &Value) -> Option<Vec<String>> {
 }
 
 fn as_strs(list: &Option<Vec<String>>) -> Option<Vec<&str>> {
-    list.as_ref().map(|p| p.iter().map(String::as_str).collect())
+    list.as_ref()
+        .map(|p| p.iter().map(String::as_str).collect())
 }
 
 fn assert_none_failed(what: &str, failures: &[String]) {
@@ -127,11 +133,7 @@ fn verify_signature_agrees_with_python_on_every_case() {
         .iter()
         .filter(|r| {
             let expected = matches!(get(r, "valid"), Value::Bool(true));
-            let got = verify_signature(
-                text(r, "public"),
-                get(r, "payload"),
-                text(r, "signature"),
-            );
+            let got = verify_signature(text(r, "public"), get(r, "payload"), text(r, "signature"));
             got != expected
         })
         .map(|r| text(r, "case").to_owned())
@@ -142,8 +144,12 @@ fn verify_signature_agrees_with_python_on_every_case() {
 #[test]
 fn session_proofs_are_byte_identical_to_pythons() {
     for r in rows("proofs.jsonl", 4) {
-        let proof = session_proof(text(&r, "session_private"), text(&r, "run_id"), text(&r, "name"))
-            .expect("valid key");
+        let proof = session_proof(
+            text(&r, "session_private"),
+            text(&r, "run_id"),
+            text(&r, "name"),
+        )
+        .expect("valid key");
         assert_eq!(proof, text(&r, "proof"), "proof for {:?}", text(&r, "name"));
     }
 }
@@ -165,7 +171,12 @@ fn grant_case(r: &Value) -> Option<String> {
     let Value::Object(outcome) = get(r, "outcome") else {
         panic!("{case}: outcome is not an object")
     };
-    match (outcome.get("ok"), outcome.get("error"), outcome.get("crash"), got) {
+    match (
+        outcome.get("ok"),
+        outcome.get("error"),
+        outcome.get("crash"),
+        got,
+    ) {
         (Some(Value::Bool(true)), None, None, Ok(verified)) => {
             // What the verifier hands back is the grant it checked.
             let Value::Object(fields) = grant else {
@@ -246,7 +257,10 @@ fn make_grant_has_pythons_shape_and_verifies() {
             &proof,
             NOW + 1.0,
         );
-        assert_eq!(verdict.is_ok(), matches!(get(get(&r, "verifies"), "ok"), Value::Bool(true)));
+        assert_eq!(
+            verdict.is_ok(),
+            matches!(get(get(&r, "verifies"), "ok"), Value::Bool(true))
+        );
         assert_eq!(
             grant.get("agent_id"),
             Some(&Value::Str(agent_id(&controller.public_hex())))

@@ -28,13 +28,13 @@ impl SigningKey {
         Self::from_seed(seed)
     }
 
-    /// A new key from the system's secure random source.
-    pub fn generate() -> Self {
+    /// A new key from the system's secure random source; an error, never a panic, if that source fails.
+    pub fn generate() -> Result<Self, IdentityError> {
         let mut seed = [0u8; SEED_LEN];
         SystemRandom::new()
             .fill(&mut seed)
-            .expect("the system's secure random source is available");
-        Self::from_seed(seed).expect("any 32 bytes are an Ed25519 seed")
+            .map_err(|_| IdentityError::Random)?;
+        Self::from_seed(seed)
     }
 
     fn from_seed(seed: [u8; SEED_LEN]) -> Result<Self, IdentityError> {
@@ -74,12 +74,23 @@ pub fn sign(private_hex: &str, payload: &Value) -> Result<String, IdentityError>
 
 /// Python's `verify_signature`: true only for a valid signature by that key over `canonical_json(payload)`; any
 /// unreadable key or signature is false, never an error.
+#[must_use]
 pub fn verify_signature(public_hex: &str, payload: &Value, signature_hex: &str) -> bool {
+    verify_message(
+        public_hex,
+        canonical_json(payload).as_bytes(),
+        signature_hex,
+    )
+}
+
+/// A signature check over raw bytes, as `cryptography`'s `Ed25519PublicKey.verify` makes it: cofactorless, refusing
+/// S at or above the group order and a non-canonical R (tests/reference/ed25519_edges.jsonl pins this).
+fn verify_message(public_hex: &str, message: &[u8], signature_hex: &str) -> bool {
     let (Some(public), Some(signature)) = (from_hex(public_hex), from_hex(signature_hex)) else {
         return false;
     };
     UnparsedPublicKey::new(&ED25519, public)
-        .verify(canonical_json(payload).as_bytes(), &signature)
+        .verify(message, &signature)
         .is_ok()
 }
 

@@ -19,7 +19,8 @@ use nanda_records::pyjson::Value;
 
 pub use error::IdentityError;
 pub use grant::{
-    DEFAULT_PERMISSIONS, GRANT_TTL_SECONDS, IssuedGrant, make_grant, session_proof, verify_grant,
+    DEFAULT_PERMISSIONS, GRANT_TTL_SECONDS, IssuedGrant, VerifiedGrant, make_grant,
+    make_grant_with_session, session_proof, verify_grant,
 };
 pub use key::{SigningKey, sign, verify_signature};
 
