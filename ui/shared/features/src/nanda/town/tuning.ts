@@ -15,8 +15,14 @@ export const TOWN_READ_CONCURRENCY = 4
 /** How often the map asks which agents are handling a request right now (running flows). */
 export const ACTIVE_POLL_MS = 10_000
 
-/** Running flows started within this window count; a request older than a day is not "right now". */
-export const ACTIVE_LOOKBACK_MS = 86_400_000
+/** One page of running flows is plenty to say which agents are busy; the Flows page has the full list. */
+export const RUNNING_FLOWS_LIMIT = 100
+
+/** One lap of a road for a traffic dot, in seconds. */
+export const TRAFFIC_LAP_S = 2.4
+
+/** At most this many roads carry moving dots; the rest hold still dots, so a busy town stays light to draw. */
+export const MAX_MOVING_ROADS = 40
 
 /** How far a selection on the map draws back what it does not connect to (opacity). Names stay readable. */
 export const DRAWN_BACK = { building: 0.3, road: 0.12, name: 0.6 } as const

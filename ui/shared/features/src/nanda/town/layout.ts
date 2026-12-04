@@ -180,11 +180,11 @@ function curve(from: Pt, to: Pt) {
   return `M${n1(from[0])},${n1(from[1])} C${n1(a[0])},${n1(a[1])} ${n1(b[0])},${n1(b[1])} ${n1(to[0])},${n1(to[1])}`
 }
 
-/** The cubic curve's point at t = 1/2: (P0 + 3 P1 + 3 P2 + P3) / 8. */
-function middle(from: Pt, to: Pt): Pt {
-  const [a, b] = controls(from, to)
-  return [(from[0] + 3 * a[0] + 3 * b[0] + to[0]) / 8, (from[1] + 3 * a[1] + 3 * b[1] + to[1]) / 8]
-}
+/**
+ * The curve's middle (t = 1/2). With each control point level with its end and pulled halfway across, the cubic's
+ * (P0 + 3 P1 + 3 P2 + P3) / 8 is exactly halfway between the ends.
+ */
+const middle = (from: Pt, to: Pt): Pt => [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2]
 
 /** The smallest box around the points, by a loop: spreading thousands of values into Math.min overflows the stack. */
 function bounds(points: readonly Pt[]) {

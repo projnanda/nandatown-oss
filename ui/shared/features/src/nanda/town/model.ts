@@ -118,11 +118,14 @@ export function activeAgentIds(
   agents: readonly AgentInput[],
 ): Set<string> {
   const ids = new Set(agents.map((a) => a.id))
+  // Each name with the one agent that has it, or null once a second agent shares it: built once, not per flow.
+  const byName = new Map<string, string | null>()
+  for (const a of agents) byName.set(a.name, byName.has(a.name) ? null : a.id)
   return new Set(
     flows.flatMap((f) => {
       if (f.root_agent_id) return ids.has(f.root_agent_id) ? [f.root_agent_id] : []
-      const named = agents.filter((a) => a.name === f.root_agent_name)
-      return named.length === 1 && named[0] ? [named[0].id] : []
+      const only = f.root_agent_name ? byName.get(f.root_agent_name) : null
+      return only ? [only] : []
     }),
   )
 }
