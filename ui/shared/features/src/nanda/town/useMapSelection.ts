@@ -41,6 +41,23 @@ const ARROWS: Record<string, Direction> = {
   ArrowDown: 'down',
 }
 
+/**
+ * Where a key moves focus from `key`: arrows by where buildings stand on screen, Home and End by reading order.
+ * Undefined for a key that does not move focus; null for one that would, but there is nowhere to go.
+ */
+export function keyTarget(
+  pressed: string,
+  key: string,
+  order: readonly string[],
+  buildings: readonly Placed[],
+): string | null | undefined {
+  const dir = ARROWS[pressed]
+  if (dir) return step(buildings, key, dir)
+  if (pressed === 'Home') return order[0] ?? null
+  if (pressed === 'End') return order.at(-1) ?? null
+  return undefined
+}
+
 /** The map's building elements carry `data-button` with their key; found on demand, so nothing is kept per element. */
 const buttonFor = (svg: SVGSVGElement | null, key: string | null) =>
   [...(svg?.querySelectorAll<SVGGElement>('[data-button]') ?? [])].find(
@@ -48,9 +65,29 @@ const buttonFor = (svg: SVGSVGElement | null, key: string | null) =>
   )
 
 /**
- * `order` is every building's key in reading order (agents, harnesses, services), for Home and End and the tab stop;
- * the arrows move by where buildings stand on screen.
+ * Keeps keyboard focus in the map when the focused building is removed (a refetch, reads streaming in): focus falls
+ * to the page, so it is given to the map's tab stop. A building React only moves keeps its focus by itself. Focus the
+ * user moves elsewhere is let go, and left alone.
  */
+function useFocusRestore(svg: RefObject<SVGSVGElement | null>, current: string | null) {
+  const held = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    if (!held.current || document.activeElement !== document.body) return
+    const target = buttonFor(svg.current, held.current) ?? buttonFor(svg.current, current)
+    target?.focus()
+  })
+  const hold = (key: string) => {
+    held.current = key
+  }
+  /** Focus left the building on purpose (it is still on the page, and focus went outside the map). */
+  const release = (event: { currentTarget: Element; relatedTarget: Element | null }) => {
+    const leftTheMap = !svg.current?.contains(event.relatedTarget)
+    if (event.currentTarget.isConnected && leftTheMap) held.current = null
+  }
+  return { hold, release }
+}
+
+/** `order` is every building's key in reading order (agents, harnesses, services): Home, End and the tab stop. */
 export function useMapSelection(
   order: readonly string[],
   buildings: readonly Placed[],
@@ -58,26 +95,22 @@ export function useMapSelection(
 ) {
   const [picked, setPicked] = useState<string | null>(null)
   const [active, setActive] = useState<string | null>(null)
-  // The building that last had focus, kept until focus moves elsewhere on purpose (not when the building goes away).
-  const held = useRef<string | null>(null)
-
   const selected = picked && order.includes(picked) ? picked : null
   const current = active && order.includes(active) ? active : (order[0] ?? null)
-
-  // A building that had focus was removed or moved (reads streaming in, a refetch): give focus back to the map.
-  useLayoutEffect(() => {
-    if (!held.current || document.activeElement !== document.body) return
-    const target = buttonFor(svg.current, held.current) ?? buttonFor(svg.current, current)
-    target?.focus()
-  })
+  const focus = useFocusRestore(svg, current)
 
   const moveTo = (key: string) => {
     setActive(key)
-    buttonFor(svg.current, key)?.focus()
+    buttonFor(svg.current, key)?.focus({ preventScroll: true })
   }
   const toggle = (key: string) => {
     setActive(key)
     setPicked((was) => (was === key ? null : key))
+  }
+  /** A click on a name: select its building and give it focus, so the arrows carry on from there. */
+  const pick = (key: string) => {
+    toggle(key)
+    moveTo(key)
   }
 
   const onKey = (event: KeyboardEvent, key: string) => {
@@ -85,36 +118,20 @@ export function useMapSelection(
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
       if (!event.repeat) toggle(key)
-      return
-    }
-    if (event.key === 'Escape') {
-      if (!selected) return
+    } else if (event.key === 'Escape' && selected) {
       event.preventDefault()
       setPicked(null)
-      return
+    } else {
+      const next = keyTarget(event.key, key, order, buildings)
+      if (next === undefined) return
+      event.preventDefault()
+      if (next) moveTo(next)
     }
-    const dir = ARROWS[event.key]
-    const next = dir
-      ? step(buildings, key, dir)
-      : event.key === 'Home'
-        ? order[0]
-        : event.key === 'End'
-          ? order.at(-1)
-          : undefined
-    if (next === undefined) return
-    event.preventDefault()
-    if (next) moveTo(next)
   }
-
   const onFocus = (key: string) => {
-    held.current = key
+    focus.hold(key)
     setActive(key)
   }
-  /** Focus left the building on purpose (it is still on the page): stop holding it. */
-  const onBlur = (event: { currentTarget: Element; relatedTarget: Element | null }) => {
-    const leftTheMap = !svg.current?.contains(event.relatedTarget)
-    if (event.currentTarget.isConnected && leftTheMap) held.current = null
-  }
 
-  return { selected, current, toggle, onKey, onFocus, onBlur }
+  return { selected, current, toggle, pick, onKey, onFocus, onBlur: focus.release }
 }

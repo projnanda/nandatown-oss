@@ -15,18 +15,19 @@ function uses(a: TownAgent): string {
   return names.uses(a.serviceIds.length)
 }
 
-function usedBy(s: TownService, complete: boolean): string {
+/** Who uses a service, as far as the reads say: still checking while some are pending, "at least" if some failed. */
+function usedBy(s: TownService, town: Town): string {
   if (s.kind === 'always-on') return names.usedByEvery
-  if (s.agentIds.length > 0)
-    return complete ? names.usedBy(s.agentIds.length) : names.usedBySoFar(s.agentIds.length)
-  return complete ? names.usedByNone : names.usedByUnknown
+  const n = s.agentIds.length
+  if (town.pendingAgents > 0) return n ? names.usedBySoFar(n) : names.usedByUnknown
+  if (town.failedAgents > 0) return n ? names.usedByAtLeast(n) : names.usedByUnknown
+  return n ? names.usedBy(n) : names.usedByNone
 }
 
 /** A spoken name for each placed building, by key. */
 export function spokenNames(town: Town, buildings: readonly Placed[]): Map<string, string> {
   const agents = new Map(town.agents.map((a) => [a.id, a]))
   const services = new Map(town.services.map((s) => [s.id, s]))
-  const complete = town.pendingAgents === 0 && town.failedAgents === 0
   const harnesses = town.agents.filter((a) => a.harness).length
   return new Map(
     buildings.flatMap((b): [string, string][] => {
@@ -39,7 +40,7 @@ export function spokenNames(town: Town, buildings: readonly Placed[]): Map<strin
       }
       const s = services.get(b.id)
       if (!s) return []
-      return [[b.key, names.service(s.label, names.kind[s.kind], s.isNew, usedBy(s, complete))]]
+      return [[b.key, names.service(s.label, names.kind[s.kind], s.isNew, usedBy(s, town))]]
     }),
   )
 }

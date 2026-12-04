@@ -17,7 +17,7 @@ import { Captions, FocusRing, Ground, Labels, RoadsOver, RoadsUnder } from './Ma
 import type { Town } from './model'
 import { spokenNames } from './spoken'
 import { TownLegend } from './TownLegend'
-import { lightsFor, useMapSelection } from './useMapSelection'
+import { lightsFor, useMapSelection, type Lights } from './useMapSelection'
 
 /** Longer names are cut (by character, so an emoji stays whole), with the full name in the Table view. */
 const LABEL_MAX = 16
@@ -61,13 +61,45 @@ function useFacts(town: Town) {
   return { label, facts, harnesses }
 }
 
+type Pick = ReturnType<typeof useMapSelection>
+
+/** Every building as a button, back to front. */
+function Buildings({
+  town,
+  buildings,
+  lights,
+  pick,
+}: {
+  town: Town
+  buildings: readonly Placed[]
+  lights: Lights
+  pick: Pick
+}) {
+  const spoken = spokenNames(town, buildings)
+  const { facts } = useFacts(town)
+  return buildings.map((b) => (
+    <MapBuilding
+      key={b.key}
+      placed={b}
+      name={spoken.get(b.key) ?? b.id}
+      {...facts(b)}
+      dimmed={!!lights && !lights.buildings.has(b.key)}
+      selected={pick.selected === b.key}
+      tabbable={pick.current === b.key}
+      onToggle={pick.toggle}
+      onKey={pick.onKey}
+      onFocus={pick.onFocus}
+      onBlur={pick.onBlur}
+    />
+  ))
+}
+
 function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
   const svg = useRef<SVGSVGElement>(null)
   const helpId = useId()
   const pick = useMapSelection(readingOrder(town, layout.buildings), layout.buildings, svg)
   const lights = lightsFor(pick.selected, layout.roads, town)
-  const spoken = spokenNames(town, layout.buildings)
-  const { label, facts, harnesses } = useFacts(town)
+  const { label, harnesses } = useFacts(town)
   const { x, y, w, h } = layout.viewBox
   return (
     <>
@@ -91,23 +123,9 @@ function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
         >
           <Ground layout={layout} />
           <RoadsUnder roads={layout.roads} lights={lights} />
-          {layout.buildings.map((b) => (
-            <MapBuilding
-              key={b.key}
-              placed={b}
-              name={spoken.get(b.key) ?? b.id}
-              {...facts(b)}
-              dimmed={!!lights && !lights.buildings.has(b.key)}
-              selected={pick.selected === b.key}
-              tabbable={pick.current === b.key}
-              onToggle={pick.toggle}
-              onKey={pick.onKey}
-              onFocus={pick.onFocus}
-              onBlur={pick.onBlur}
-            />
-          ))}
+          <Buildings town={town} buildings={layout.buildings} lights={lights} pick={pick} />
           <RoadsOver roads={layout.roads} lights={lights} />
-          <Labels buildings={layout.buildings} name={label} lights={lights} onPick={pick.toggle} />
+          <Labels buildings={layout.buildings} name={label} lights={lights} onPick={pick.pick} />
           <Captions layout={layout} />
           <FocusRing building={layout.buildings.find((b) => b.key === pick.current)} />
         </svg>

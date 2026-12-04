@@ -85,11 +85,14 @@ function Body({ town, selected }: { town: Town; selected: string | null }) {
     ? town.services.find((s) => `service:${s.id}` === selected)
     : undefined
   if (service) return <ServiceCard service={service} town={town} />
-  // The map's description already reads this to a screen reader.
+  // The map's description already reads the help to a screen reader; it hears that nothing is selected.
   return (
-    <p aria-hidden="true" className="text-muted-foreground">
-      {copy.map.help}
-    </p>
+    <>
+      <p className="sr-only">{copy.details.nothing}</p>
+      <p aria-hidden="true" className="text-muted-foreground">
+        {copy.map.help}
+      </p>
+    </>
   )
 }
 

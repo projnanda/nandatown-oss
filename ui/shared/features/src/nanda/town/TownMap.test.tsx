@@ -355,7 +355,11 @@ describe('Town map', () => {
     serveTown()
     const { queryClient } = renderApp('/town')
     const drawing = await map()
-    act(() => within(drawing).getByRole('button', { name: /^support,/ }).focus())
+    act(() =>
+      within(drawing)
+        .getByRole('button', { name: /^support,/ })
+        .focus(),
+    )
     const tableTab = screen.getByRole('tab', { name: copy.views.table })
     act(() => tableTab.focus())
     serveTown(false, ['support'])
@@ -374,7 +378,8 @@ describe('Town map', () => {
       ),
     )
     renderApp('/town')
-    const drawing = await map()
+    // support's read fails, so its road to Zendesk is unknown: 2 roads, not 3.
+    const drawing = await screen.findByRole('group', { name: copy.map.label(2, 1, 4, 2) })
     expect(
       await within(drawing).findByRole('button', {
         name: 'Zendesk, MCP server, used by at least 1 agent',

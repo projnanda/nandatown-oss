@@ -162,7 +162,7 @@ function grow(points: readonly Pt[], by: number): Pt[] {
 }
 
 /**
- * The keyboard focus ring: the focus colour 4 px outside the building that holds the tab stop, over a gap in the
+ * The keyboard focus ring: the focus colour 4 px outside the building that holds the tab stop, over a thin gap in the
  * background colour, drawn above every building and name. Shown only while something in the map has keyboard focus
  * (the map is the `group/map`).
  */
@@ -177,7 +177,7 @@ export function FocusRing({ building }: { building: Placed | undefined }) {
       strokeLinejoin="round"
       className="invisible group-has-[:focus-visible]/map:visible"
     >
-      <polygon points={ring} stroke="var(--background)" strokeWidth={5} />
+      <polygon points={ring} stroke="var(--background)" strokeWidth={3} />
       <polygon points={ring} stroke="var(--ring)" strokeWidth={2} />
     </g>
   )
