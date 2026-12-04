@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ground, P, up, type Pt } from './iso'
+import { hull, P, type Pt } from './iso'
 import {
   AVENUE_HALF,
   captionAt,
@@ -8,11 +8,11 @@ import {
   LABEL_HALF_WIDTH,
   labelAt,
   layoutTown,
+  outlineOf,
   peakOf,
   type Placed,
 } from './layout'
 import type { Town, TownAgent, TownService } from './model'
-import { SHAPE } from './shapes'
 
 const agent = (id: string, serviceIds: string[] = []): TownAgent => ({
   id,
@@ -63,29 +63,7 @@ const overlap = (a: Placed, b: Placed) =>
 
 const many = (prefix: string, n: number) => Array.from({ length: n }, (_, k) => `${prefix}${k}`)
 
-/** The convex hull of points (monotone chain), counter-clockwise in screen coordinates. */
-function hull(points: readonly Pt[]): Pt[] {
-  const sorted = points.toSorted((a, b) => a[0] - b[0] || a[1] - b[1])
-  const cross = (o: Pt, a: Pt, b: Pt) =>
-    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-  const half = (list: readonly Pt[]) =>
-    list.reduce<Pt[]>((acc, p) => {
-      const out = [...acc]
-      while (out.length >= 2 && cross(out[out.length - 2]!, out[out.length - 1]!, p) <= 0) out.pop()
-      return [...out, p]
-    }, [])
-  const lower = half(sorted)
-  const upper = half(sorted.toReversed())
-  return [...lower.slice(0, -1), ...upper.slice(0, -1)]
-}
-
-/** A building's outline on screen: its ground, its walls' tops and, for a house, its roof's apex. */
-function outline(b: Placed): Pt[] {
-  const { wall, roof } = SHAPE[b.tone]
-  const base = ground(b.i, b.j, FOOT, FOOT)
-  const apex = roof > 0 ? [up(P(b.i + FOOT / 2, b.j + FOOT / 2), wall + roof)] : []
-  return hull([...base, ...base.map((p) => up(p, wall)), ...apex])
-}
+const outline = outlineOf
 
 /** Strictly inside a convex polygon. */
 function inside(p: Pt, polygon: readonly Pt[]): boolean {
@@ -95,6 +73,29 @@ function inside(p: Pt, polygon: readonly Pt[]): boolean {
   })
   return sides.every((s) => s > 0) || sides.every((s) => s < 0)
 }
+
+describe('hull', () => {
+  it('keeps the corners and drops points inside or on an edge', () => {
+    const square: Pt[] = [
+      [0, 0],
+      [10, 0],
+      [10, 10],
+      [0, 10],
+    ]
+    const h = hull([...square, [5, 5], [5, 0], [10, 5]])
+    expect(h).toHaveLength(4)
+    expect(new Set(h.map((p) => p.join(',')))).toEqual(new Set(square.map((p) => p.join(','))))
+  })
+
+  it('outlines a building as a hexagon whose top is its wall height above its back corner', () => {
+    const block: Placed = { key: 'service:s', kind: 'service', id: 's', i: 0, j: 0, tone: 'server' }
+    const tall: Placed = { ...block, tone: 'always-on' }
+    const top = (b: Placed) => Math.min(...outlineOf(b).map(([, y]) => y))
+    expect(outlineOf(block)).toHaveLength(6)
+    expect(top(block)).toBe(P(0, 0)[1] - 40)
+    expect(top(tall)).toBe(P(0, 0)[1] - 56)
+  })
+})
 
 describe('layoutTown', () => {
   it('puts every agent left of the avenue and every service right of it', () => {

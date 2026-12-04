@@ -9,7 +9,7 @@
  * screen), and the higher one is slid down along (1, 1), which moves it straight down the screen, until the two are
  * level. Coding harnesses use no gateway services, so they stand together as one building.
  */
-import { HH, P, type Pt, ground, up } from './iso'
+import { HH, P, type Pt, ground, hull, up } from './iso'
 import type { Town } from './model'
 import { FLAG_HEIGHT, SHAPE } from './shapes'
 import { agentTone, serviceTone, type Tone } from './tones'
@@ -129,8 +129,9 @@ function level(west: readonly Entry[], east: readonly Entry[]) {
  */
 export const agentDoor = (b: Placed): Pt => up(P(b.i + FOOT, b.j + FOOT / 2), SHAPE[b.tone].wall)
 export const serviceDoor = (b: Placed): Pt => up(P(b.i + FOOT / 2, b.j + FOOT), SHAPE[b.tone].wall)
-/** The middle of a building's footprint, on the ground. */
-const centre = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
+/** The middle of a building's footprint, on the ground: where the map's arrow keys measure from. */
+export const centreOf = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
+const centre = centreOf
 
 /**
  * Where a building's name sits: on its own roof (the flat top, or part way up a house's pyramid). Under the front
@@ -139,6 +140,14 @@ const centre = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
 export const labelAt = (b: Placed): Pt => {
   const { wall, roof } = SHAPE[b.tone]
   return up(centre(b), wall + roof * 0.4)
+}
+
+/** A building's outline on screen: its ground, its walls' tops and, for a house, its roof's apex. */
+export function outlineOf(b: Placed): Pt[] {
+  const { wall, roof } = SHAPE[b.tone]
+  const base = ground(b.i, b.j, FOOT, FOOT)
+  const apex = roof > 0 ? [up(centre(b), wall + roof)] : []
+  return hull([...base, ...base.map((p) => up(p, wall)), ...apex])
 }
 
 /** Where a New flag stands: a house's apex, or a flat roof's back corner (above its name, never on it). */

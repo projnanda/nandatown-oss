@@ -1,20 +1,23 @@
 /**
  * The Town drawn as a small isometric town (issue #12, slice 1b): agents on the left, services on the right, and a
- * road across the avenue for every agent that uses a service. One named image for now; the Table view holds the same
- * facts as text, and the next slice makes the buildings selectable.
+ * road across the avenue for every agent that uses a service. Every building is a button: selecting one lights its
+ * roads, draws the rest back, and describes it in the card below; the map is one tab stop, and the arrow keys move
+ * between buildings the way they point on screen. The Table view holds the same facts as text.
  *
  * Painter's order: ground, roads (under the buildings), buildings back to front, then on top the roads again in thin
  * dashes with a dot at each end (so a road running behind a building still shows where it lands), the names (each on
- * its own roof) and the quarters' captions.
+ * its own roof), the quarters' captions and the keyboard focus ring.
  */
-import { useRef } from 'react'
-import { Building } from './Building'
+import { useId, useRef } from 'react'
 import { copy } from './copy'
-import { pts, type Pt } from './iso'
-import { captionAt, labelAt, layoutTown, type Placed, type Road, type TownLayout } from './layout'
+import { HARNESSES, layoutTown, type Placed, type TownLayout } from './layout'
+import { MapBuilding } from './MapBuilding'
+import { MapDetails } from './MapDetails'
+import { Captions, FocusRing, Ground, Labels, RoadsOver, RoadsUnder } from './MapLayers'
 import type { Town } from './model'
+import { spokenNames } from './spoken'
 import { TownLegend } from './TownLegend'
-import { useOverflowsX } from './useOverflowsX'
+import { lightsFor, useMapSelection, type Lights } from './useMapSelection'
 
 /** Longer names are cut (by character, so an emoji stays whole), with the full name in the Table view. */
 const LABEL_MAX = 16
@@ -26,165 +29,116 @@ const short = (s: string) => {
 /** Below this width the drawing scrolls sideways instead of shrinking its names past reading (a laptop fits it). */
 const MIN_WIDTH = 880
 
-function Ground({ layout }: { layout: TownLayout }) {
-  const plot = (corners: Pt[]) =>
-    corners.length ? (
-      <polygon points={pts(corners)} style={{ fill: 'var(--muted)' }} stroke="var(--border)" />
-    ) : null
-  return (
-    <g>
-      {plot(layout.plots.agents)}
-      {plot(layout.plots.services)}
-    </g>
-  )
+/** The order Home, End and the tab stop follow: agents, then the harnesses, then services, as the tables list them. */
+function readingOrder(town: Town, buildings: readonly Placed[]): string[] {
+  const placed = new Set(buildings.map((b) => b.key))
+  return [
+    ...town.agents.filter((a) => !a.harness).map((a) => `agent:${a.id}`),
+    HARNESSES,
+    ...town.services.map((s) => `service:${s.id}`),
+  ].filter((key) => placed.has(key))
 }
 
-function RoadsUnder({ roads }: { roads: readonly Road[] }) {
-  return (
-    <g
-      fill="none"
-      stroke="var(--muted-foreground)"
-      strokeOpacity={0.6}
-      strokeWidth={1.5}
-      strokeLinecap="round"
-    >
-      {roads.map((r) => (
-        <path key={r.key} data-road={r.key} d={r.d} />
-      ))}
-    </g>
-  )
-}
-
-function RoadsOver({ roads }: { roads: readonly Road[] }) {
-  return (
-    <g>
-      <g
-        fill="none"
-        stroke="var(--muted-foreground)"
-        strokeOpacity={0.5}
-        strokeWidth={0.75}
-        strokeDasharray="3 3"
-      >
-        {roads.map((r) => (
-          <path key={r.key} d={r.d} />
-        ))}
-      </g>
-      <g style={{ fill: 'var(--muted-foreground)' }} stroke="var(--background)" strokeWidth={1}>
-        {roads.flatMap((r) => [
-          <circle key={`${r.key}:from`} data-road-end="" cx={r.from[0]} cy={r.from[1]} r={2.5} />,
-          <circle key={`${r.key}:to`} data-road-end="" cx={r.to[0]} cy={r.to[1]} r={2.5} />,
-        ])}
-      </g>
-    </g>
-  )
-}
-
-function Labels({
-  buildings,
-  name,
-}: {
-  buildings: readonly Placed[]
-  name: (b: Placed) => string
-}) {
-  return (
-    <g
-      textAnchor="middle"
-      dominantBaseline="middle"
-      className="fill-foreground text-[11px]"
-      stroke="var(--background)"
-      strokeWidth={3}
-      paintOrder="stroke"
-    >
-      {buildings.map((b) => {
-        const [x, y] = labelAt(b)
-        return (
-          <text key={b.key} x={x} y={y}>
-            {name(b)}
-          </text>
-        )
-      })}
-    </g>
-  )
-}
-
-function Captions({ layout }: { layout: TownLayout }) {
-  const caption = (plot: Pt[], text: string) => {
-    const at = captionAt(plot)
-    return at ? (
-      <text
-        x={at[0]}
-        y={at[1]}
-        textAnchor="middle"
-        className="fill-muted-foreground text-xs font-medium"
-      >
-        {text}
-      </text>
-    ) : null
-  }
-  return (
-    <g>
-      {caption(layout.plots.agents, copy.map.agents)}
-      {caption(layout.plots.services, copy.map.services)}
-    </g>
-  )
-}
-
-export function TownMap({ town }: { town: Town }) {
-  const scroller = useRef<HTMLDivElement>(null)
-  const scrolls = useOverflowsX(scroller)
-  const layout = layoutTown(town)
+/** What each building shows: its drawn name, and whether it is new or unused. */
+function useFacts(town: Town) {
   const agents = new Map(town.agents.map((a) => [a.id, a]))
   const services = new Map(town.services.map((s) => [s.id, s]))
   const harnesses = town.agents.filter((a) => a.harness).length
   // "Unused" is only known once every agent's read is in.
   const complete = town.pendingAgents === 0 && town.failedAgents === 0
-  const { x, y, w, h } = layout.viewBox
-
-  const name = (b: Placed) => {
+  const label = (b: Placed) => {
     // A count is never cut; names are.
     if (b.kind === 'harnesses') return copy.map.harnesses(harnesses)
     return short((b.kind === 'agent' ? agents.get(b.id)?.label : services.get(b.id)?.label) ?? b.id)
   }
-  const building = (b: Placed) => {
-    if (b.kind === 'service') {
-      const s = services.get(b.id)
-      const unused = !!s && complete && s.kind !== 'always-on' && s.agentIds.length === 0
-      return <Building key={b.key} placed={b} isNew={s?.isNew ?? false} unused={unused} />
+  const facts = (b: Placed) => {
+    const s = b.kind === 'service' ? services.get(b.id) : undefined
+    return {
+      isNew: s ? s.isNew : b.kind === 'agent' && (agents.get(b.id)?.isNew ?? false),
+      unused: !!s && complete && s.kind !== 'always-on' && s.agentIds.length === 0,
     }
-    const isNew = b.kind === 'agent' && (agents.get(b.id)?.isNew ?? false)
-    return <Building key={b.key} placed={b} isNew={isNew} unused={false} />
   }
+  return { label, facts, harnesses }
+}
 
+type Pick = ReturnType<typeof useMapSelection>
+
+/** Every building as a button, back to front. */
+function Buildings({
+  town,
+  buildings,
+  lights,
+  pick,
+}: {
+  town: Town
+  buildings: readonly Placed[]
+  lights: Lights
+  pick: Pick
+}) {
+  const spoken = spokenNames(town, buildings)
+  const { facts } = useFacts(town)
+  return buildings.map((b) => (
+    <MapBuilding
+      key={b.key}
+      placed={b}
+      name={spoken.get(b.key) ?? b.id}
+      {...facts(b)}
+      dimmed={!!lights && !lights.buildings.has(b.key)}
+      selected={pick.selected === b.key}
+      tabbable={pick.current === b.key}
+      onToggle={pick.toggle}
+      onKey={pick.onKey}
+      onFocus={pick.onFocus}
+      onBlur={pick.onBlur}
+    />
+  ))
+}
+
+function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
+  const svg = useRef<SVGSVGElement>(null)
+  const helpId = useId()
+  const pick = useMapSelection(readingOrder(town, layout.buildings), layout.buildings, svg)
+  const lights = lightsFor(pick.selected, layout.roads, town)
+  const { label, harnesses } = useFacts(town)
+  const { x, y, w, h } = layout.viewBox
   return (
-    <figure className="flex flex-col gap-3">
-      <div
-        ref={scroller}
-        role="region"
-        aria-label={copy.map.region}
-        // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- a tab stop only while it scrolls, so keyboard users can scroll it (as the table primitive does)
-        tabIndex={scrolls ? 0 : undefined}
-        className="overflow-x-auto rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none"
-      >
+    <>
+      <p id={helpId} className="sr-only">
+        {copy.map.help}
+      </p>
+      <div role="region" aria-label={copy.map.region} className="overflow-x-auto rounded-md">
         <svg
-          role="img"
+          ref={svg}
+          role="group"
           aria-label={copy.map.label(
             town.agents.length - harnesses,
             harnesses,
             town.services.length,
             layout.roads.length,
           )}
+          aria-describedby={helpId}
           viewBox={`${x} ${y} ${w} ${h}`}
-          className="h-auto w-full"
+          className="group/map h-auto w-full"
           style={{ minWidth: Math.min(w, MIN_WIDTH) }}
         >
           <Ground layout={layout} />
-          <RoadsUnder roads={layout.roads} />
-          {layout.buildings.map(building)}
-          <RoadsOver roads={layout.roads} />
-          <Labels buildings={layout.buildings} name={name} />
+          <RoadsUnder roads={layout.roads} lights={lights} />
+          <Buildings town={town} buildings={layout.buildings} lights={lights} pick={pick} />
+          <RoadsOver roads={layout.roads} lights={lights} />
+          <Labels buildings={layout.buildings} name={label} lights={lights} onPick={pick.pick} />
           <Captions layout={layout} />
+          <FocusRing building={layout.buildings.find((b) => b.key === pick.current)} />
         </svg>
       </div>
+      <MapDetails town={town} selected={pick.selected} />
+    </>
+  )
+}
+
+export function TownMap({ town }: { town: Town }) {
+  return (
+    <figure className="flex flex-col gap-3">
+      <Drawing town={town} layout={layoutTown(town)} />
       <TownLegend />
     </figure>
   )

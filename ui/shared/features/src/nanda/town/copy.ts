@@ -56,6 +56,36 @@ export const copy = {
     services: 'Services',
     /** The scrolling box around the drawing (it scrolls sideways on narrow screens). */
     region: 'Town map',
+    help: 'Select a building to see what it connects to. Arrow keys move between buildings; Escape clears the selection.',
+  },
+  /** What each building says when it is focused: what it is, then what it connects. */
+  names: {
+    agent: (label: string, status: string, isNew: boolean, uses: string) =>
+      [label, 'agent', status.toLowerCase(), ...(isNew ? ['new'] : []), uses].join(', '),
+    service: (label: string, kind: string, isNew: boolean, usedBy: string) =>
+      [label, kind, ...(isNew ? ['new'] : []), usedBy].join(', '),
+    harnesses: (n: number) =>
+      `${count(n, 'coding harness', 'coding harnesses')}, their own MCP setup`,
+    kind: { server: 'MCP server', app: 'app', 'always-on': 'always on' },
+    uses: (n: number) => (n ? `uses ${count(n, 'service', 'services')}` : 'uses no services'),
+    usesPending: 'services not read yet',
+    usesFailed: 'services could not be read',
+    usedBy: (n: number) => `used by ${count(n, 'agent', 'agents')}`,
+    usedBySoFar: (n: number) => `used by ${count(n, 'agent', 'agents')} so far, still checking`,
+    usedByAtLeast: (n: number) => `used by at least ${count(n, 'agent', 'agents')}`,
+    usedByEvery: 'used by every deployed agent',
+    usedByNone: 'no agent uses it yet',
+    usedByUnknown: 'users not known yet',
+  },
+  details: {
+    label: 'Selected building',
+    nothing: 'Nothing selected',
+    uses: 'Uses',
+    usedBy: 'Used by',
+    added: 'Added',
+    agent: 'Agent',
+    harnesses: (n: number) =>
+      `${n === 1 ? 'This coding harness brings' : `These ${n} coding harnesses bring`} their own MCP setup, so they use no gateway services. The Table view lists each one.`,
   },
   legend: {
     label: 'Map key',
