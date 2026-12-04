@@ -129,8 +129,9 @@ function level(west: readonly Entry[], east: readonly Entry[]) {
  */
 export const agentDoor = (b: Placed): Pt => up(P(b.i + FOOT, b.j + FOOT / 2), SHAPE[b.tone].wall)
 export const serviceDoor = (b: Placed): Pt => up(P(b.i + FOOT / 2, b.j + FOOT), SHAPE[b.tone].wall)
-/** The middle of a building's footprint, on the ground. */
-const centre = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
+/** The middle of a building's footprint, on the ground: where the map's arrow keys measure from. */
+export const centreOf = (b: Placed): Pt => P(b.i + FOOT / 2, b.j + FOOT / 2)
+const centre = centreOf
 
 /**
  * Where a building's name sits: on its own roof (the flat top, or part way up a house's pyramid). Under the front
