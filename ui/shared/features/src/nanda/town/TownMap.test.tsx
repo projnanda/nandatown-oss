@@ -13,7 +13,7 @@ import { copy } from './copy'
 
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString()
 
-function serveTown(pending = false, drop: readonly string[] = []) {
+function serveTown(pending = false, drop: readonly string[] = [], running: readonly string[] = []) {
   const agent = (id: string, over: Record<string, unknown> = {}) => ({
     id,
     name: id,
@@ -65,6 +65,17 @@ function serveTown(pending = false, drop: readonly string[] = []) {
         },
       }),
     ),
+    // Running flows: the agents handling a request right now are their root agents.
+    http.get('/api/flows', ({ request }) => {
+      const status = new URL(request.url).searchParams.get('status')
+      const data = running.map((id, k) => ({
+        flow_id: `flow-${k}`,
+        root_agent_id: id,
+        status: 'running',
+        created_at: daysAgo(0),
+      }))
+      return HttpResponse.json({ data: !status || status === 'running' ? data : [], total: data.length })
+    }),
     http.get('/api/mcp/agents/:agentId/my-connections', async ({ params }) => {
       if (pending) await delay('infinite')
       return HttpResponse.json({ data: { connectors: reads[String(params.agentId)] ?? [] } })
@@ -393,5 +404,55 @@ describe('Town map', () => {
     await map()
     const details = screen.getByRole('region', { name: copy.details.label })
     expect(within(details).getByText(copy.details.nothing)).toBeInTheDocument()
+  })
+
+  it('runs traffic along the roads of an agent handling a request right now', async () => {
+    serveTown(false, [], ['billing'])
+    renderApp('/town')
+    const drawing = await map()
+    const billing = await within(drawing).findByRole('button', {
+      name: 'Billing bot, agent, running, new, active now, uses 2 services',
+    })
+    const traffic = [...drawing.querySelectorAll('[data-traffic]')].map((t) =>
+      t.getAttribute('data-traffic'),
+    )
+    expect(traffic.toSorted()).toEqual(['billing->stripe', 'billing->zendesk'])
+    expect(drawing.querySelectorAll('animateMotion').length).toBeGreaterThan(0)
+
+    await userEvent.click(billing)
+    const details = screen.getByRole('region', { name: copy.details.label })
+    expect(within(details).getByText(copy.details.activeNow, { exact: false })).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('tab', { name: copy.views.table }))
+    const agents = await screen.findByRole('table', { name: copy.agents.caption })
+    expect(
+      within(within(agents).getByRole('row', { name: /Billing bot/ })).getByText(
+        copy.agents.activeNow,
+        { exact: false },
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('holds the traffic still when motion is reduced', async () => {
+    const original = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia
+    try {
+      serveTown(false, [], ['billing'])
+      renderApp('/town')
+      const drawing = await map()
+      await waitFor(() => expect(drawing.querySelectorAll('[data-traffic]')).toHaveLength(2))
+      expect(drawing.querySelectorAll('animateMotion')).toHaveLength(0)
+    } finally {
+      window.matchMedia = original
+    }
   })
 })

@@ -136,6 +136,15 @@ describe('buildTown', () => {
     expect([t.pendingAgents, t.failedAgents, t.links]).toEqual([1, 1, 0])
   })
 
+  it('marks the agents handling a request right now', () => {
+    const t = town({ agents: [agent('busy'), agent('quiet')], active: new Set(['busy']) })
+    expect(t.agents.map((a) => [a.id, a.active])).toEqual([
+      ['busy', true],
+      ['quiet', false],
+    ])
+    expect(town({ agents: [agent('x')] }).agents[0]?.active).toBe(false)
+  })
+
   it('marks new agents and services and counts them', () => {
     const t = town({
       agents: [agent('fresh', { created_at: daysAgo(3) }), agent('old')],

@@ -129,6 +129,16 @@ describe('layoutTown', () => {
     expect(clashes).toEqual([])
   })
 
+  it('knows the middle of each road, between its two ends', () => {
+    const { roads } = layoutTown(
+      town([agent('a', ['s', 't'])], [service('s', ['a']), service('t', ['a'])]),
+    )
+    for (const r of roads) {
+      expect(r.mid[0]).toBeGreaterThan(Math.min(r.from[0], r.to[0]))
+      expect(r.mid[0]).toBeLessThan(Math.max(r.from[0], r.to[0]))
+    }
+  })
+
   it('draws one road per link, from the agent’s side of the avenue to the service’s', () => {
     const t = town(
       [agent('billing', ['stripe', 'zendesk']), agent('support', ['zendesk'])],
