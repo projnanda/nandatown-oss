@@ -1,19 +1,23 @@
 /**
  * The Town drawn as a small isometric town (issue #12, slice 1b): agents on the left, services on the right, and a
- * road across the avenue for every agent that uses a service. One named image for now; the Table view holds the same
- * facts as text, and the next slice makes the buildings selectable.
+ * road across the avenue for every agent that uses a service. Every building is a button: selecting one lights its
+ * roads, draws the rest back, and describes it in the card below; the map is one tab stop, and the arrow keys move
+ * between buildings. The Table view holds the same facts as text.
  *
  * Painter's order: ground, roads (under the buildings), buildings back to front, then on top the roads again in thin
  * dashes with a dot at each end (so a road running behind a building still shows where it lands), the names (each on
  * its own roof) and the quarters' captions.
  */
-import { useRef } from 'react'
-import { Building } from './Building'
+import { useId, useRef } from 'react'
 import { copy } from './copy'
-import { pts, type Pt } from './iso'
-import { captionAt, labelAt, layoutTown, type Placed, type Road, type TownLayout } from './layout'
+import { HARNESSES, layoutTown, type Placed } from './layout'
+import { MapBuilding } from './MapBuilding'
+import { MapDetails } from './MapDetails'
+import { Captions, Ground, Labels, RoadsOver, RoadsUnder } from './MapLayers'
 import type { Town } from './model'
+import { spokenNames } from './spoken'
 import { TownLegend } from './TownLegend'
+import { lightsFor, useMapSelection } from './useMapSelection'
 import { useOverflowsX } from './useOverflowsX'
 
 /** Longer names are cut (by character, so an emoji stays whole), with the full name in the Table view. */
@@ -26,113 +30,24 @@ const short = (s: string) => {
 /** Below this width the drawing scrolls sideways instead of shrinking its names past reading (a laptop fits it). */
 const MIN_WIDTH = 880
 
-function Ground({ layout }: { layout: TownLayout }) {
-  const plot = (corners: Pt[]) =>
-    corners.length ? (
-      <polygon points={pts(corners)} style={{ fill: 'var(--muted)' }} stroke="var(--border)" />
-    ) : null
-  return (
-    <g>
-      {plot(layout.plots.agents)}
-      {plot(layout.plots.services)}
-    </g>
-  )
-}
-
-function RoadsUnder({ roads }: { roads: readonly Road[] }) {
-  return (
-    <g
-      fill="none"
-      stroke="var(--muted-foreground)"
-      strokeOpacity={0.6}
-      strokeWidth={1.5}
-      strokeLinecap="round"
-    >
-      {roads.map((r) => (
-        <path key={r.key} data-road={r.key} d={r.d} />
-      ))}
-    </g>
-  )
-}
-
-function RoadsOver({ roads }: { roads: readonly Road[] }) {
-  return (
-    <g>
-      <g
-        fill="none"
-        stroke="var(--muted-foreground)"
-        strokeOpacity={0.5}
-        strokeWidth={0.75}
-        strokeDasharray="3 3"
-      >
-        {roads.map((r) => (
-          <path key={r.key} d={r.d} />
-        ))}
-      </g>
-      <g style={{ fill: 'var(--muted-foreground)' }} stroke="var(--background)" strokeWidth={1}>
-        {roads.flatMap((r) => [
-          <circle key={`${r.key}:from`} data-road-end="" cx={r.from[0]} cy={r.from[1]} r={2.5} />,
-          <circle key={`${r.key}:to`} data-road-end="" cx={r.to[0]} cy={r.to[1]} r={2.5} />,
-        ])}
-      </g>
-    </g>
-  )
-}
-
-function Labels({
-  buildings,
-  name,
-}: {
-  buildings: readonly Placed[]
-  name: (b: Placed) => string
-}) {
-  return (
-    <g
-      textAnchor="middle"
-      dominantBaseline="middle"
-      className="fill-foreground text-[11px]"
-      stroke="var(--background)"
-      strokeWidth={3}
-      paintOrder="stroke"
-    >
-      {buildings.map((b) => {
-        const [x, y] = labelAt(b)
-        return (
-          <text key={b.key} x={x} y={y}>
-            {name(b)}
-          </text>
-        )
-      })}
-    </g>
-  )
-}
-
-function Captions({ layout }: { layout: TownLayout }) {
-  const caption = (plot: Pt[], text: string) => {
-    const at = captionAt(plot)
-    return at ? (
-      <text
-        x={at[0]}
-        y={at[1]}
-        textAnchor="middle"
-        className="fill-muted-foreground text-xs font-medium"
-      >
-        {text}
-      </text>
-    ) : null
-  }
-  return (
-    <g>
-      {caption(layout.plots.agents, copy.map.agents)}
-      {caption(layout.plots.services, copy.map.services)}
-    </g>
-  )
+/** The order the arrow keys walk: agents, then the harnesses, then services, as the tables list them. */
+function readingOrder(town: Town, buildings: readonly Placed[]): string[] {
+  const placed = new Set(buildings.map((b) => b.key))
+  return [
+    ...town.agents.filter((a) => !a.harness).map((a) => `agent:${a.id}`),
+    HARNESSES,
+    ...town.services.map((s) => `service:${s.id}`),
+  ].filter((key) => placed.has(key))
 }
 
 export function TownMap({ town }: { town: Town }) {
   const scroller = useRef<HTMLDivElement>(null)
   const scrolls = useOverflowsX(scroller)
+  const helpId = useId()
   const layout = layoutTown(town)
+  const pick = useMapSelection(readingOrder(town, layout.buildings))
+  const lights = lightsFor(pick.selected, layout.roads)
+  const spoken = spokenNames(town, layout.buildings)
   const agents = new Map(town.agents.map((a) => [a.id, a]))
   const services = new Map(town.services.map((s) => [s.id, s]))
   const harnesses = town.agents.filter((a) => a.harness).length
@@ -146,17 +61,32 @@ export function TownMap({ town }: { town: Town }) {
     return short((b.kind === 'agent' ? agents.get(b.id)?.label : services.get(b.id)?.label) ?? b.id)
   }
   const building = (b: Placed) => {
-    if (b.kind === 'service') {
-      const s = services.get(b.id)
-      const unused = !!s && complete && s.kind !== 'always-on' && s.agentIds.length === 0
-      return <Building key={b.key} placed={b} isNew={s?.isNew ?? false} unused={unused} />
-    }
-    const isNew = b.kind === 'agent' && (agents.get(b.id)?.isNew ?? false)
-    return <Building key={b.key} placed={b} isNew={isNew} unused={false} />
+    const s = b.kind === 'service' ? services.get(b.id) : undefined
+    const isNew = s ? s.isNew : b.kind === 'agent' && (agents.get(b.id)?.isNew ?? false)
+    const unused = !!s && complete && s.kind !== 'always-on' && s.agentIds.length === 0
+    return (
+      <MapBuilding
+        key={b.key}
+        placed={b}
+        name={spoken.get(b.key) ?? b.id}
+        isNew={isNew}
+        unused={unused}
+        dimmed={!!lights && !lights.buildings.has(b.key)}
+        selected={pick.selected === b.key}
+        tabbable={pick.current === b.key}
+        onToggle={() => pick.toggle(b.key)}
+        onKey={(event) => pick.onKey(event, b.key)}
+        onFocus={() => pick.focus(b.key)}
+        register={pick.register(b.key)}
+      />
+    )
   }
 
   return (
     <figure className="flex flex-col gap-3">
+      <p id={helpId} className="sr-only">
+        {copy.map.help}
+      </p>
       <div
         ref={scroller}
         role="region"
@@ -166,25 +96,27 @@ export function TownMap({ town }: { town: Town }) {
         className="overflow-x-auto rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none"
       >
         <svg
-          role="img"
+          role="group"
           aria-label={copy.map.label(
             town.agents.length - harnesses,
             harnesses,
             town.services.length,
             layout.roads.length,
           )}
+          aria-describedby={helpId}
           viewBox={`${x} ${y} ${w} ${h}`}
           className="h-auto w-full"
           style={{ minWidth: Math.min(w, MIN_WIDTH) }}
         >
           <Ground layout={layout} />
-          <RoadsUnder roads={layout.roads} />
+          <RoadsUnder roads={layout.roads} lights={lights} />
           {layout.buildings.map(building)}
-          <RoadsOver roads={layout.roads} />
-          <Labels buildings={layout.buildings} name={name} />
+          <RoadsOver roads={layout.roads} lights={lights} />
+          <Labels buildings={layout.buildings} name={name} lights={lights} />
           <Captions layout={layout} />
         </svg>
       </div>
+      <MapDetails town={town} selected={pick.selected} />
       <TownLegend />
     </figure>
   )

@@ -202,7 +202,10 @@ describe('Town map', () => {
       'href',
       '/agents/billing',
     )
-    expect(within(details).getByRole('link', { name: 'Stripe' })).toHaveAttribute('href', '/mcp/stripe')
+    expect(within(details).getByRole('link', { name: 'Stripe' })).toHaveAttribute(
+      'href',
+      '/mcp/stripe',
+    )
     expect(within(details).getByRole('link', { name: 'Zendesk' })).toBeInTheDocument()
 
     await userEvent.click(billing)
