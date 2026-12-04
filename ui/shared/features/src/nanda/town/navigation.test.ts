@@ -13,6 +13,7 @@ const agent = (id: string): TownAgent => ({
   createdAt: null,
   isNew: false,
   services: 'listed',
+  active: false,
   serviceIds: [],
 })
 const service = (id: string): TownService => ({

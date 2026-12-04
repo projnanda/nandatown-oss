@@ -24,6 +24,7 @@ const agent = (id: string, serviceIds: string[] = []): TownAgent => ({
   createdAt: null,
   isNew: false,
   services: 'listed',
+  active: false,
   serviceIds,
 })
 const service = (

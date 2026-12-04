@@ -64,6 +64,8 @@ export interface TownAgent {
   services: ServicesState
   /** Its enabled services in the Town's order, always-on ones aside; empty unless `services` is `listed`. */
   serviceIds: string[]
+  /** Handling a request right now (the root agent of a running flow). */
+  active: boolean
 }
 
 export interface TownService {
@@ -96,6 +98,33 @@ export interface TownInput {
   /** Each agent's read, by agent id. */
   reads: ReadonlyMap<string, ServicesRead>
   now: Date
+  /** Ids of the agents handling a request right now; none when absent. */
+  active?: ReadonlySet<string>
+}
+
+/** A running flow's root agent, as the flows list names it. */
+export interface FlowRoot {
+  root_agent_id?: string | null
+  root_agent_name?: string | null
+}
+
+/**
+ * The agents behind running flows: by id when the directory has it, else by name when exactly one agent has that name
+ * (the rule `AgentLink` resolves names by). A flow with an unknown id, or a name no single agent has, counts for no
+ * one: matching it by name could light the wrong agent.
+ */
+export function activeAgentIds(
+  flows: readonly FlowRoot[],
+  agents: readonly AgentInput[],
+): Set<string> {
+  const ids = new Set(agents.map((a) => a.id))
+  return new Set(
+    flows.flatMap((f) => {
+      if (f.root_agent_id) return ids.has(f.root_agent_id) ? [f.root_agent_id] : []
+      const named = agents.filter((a) => a.name === f.root_agent_name)
+      return named.length === 1 && named[0] ? [named[0].id] : []
+    }),
+  )
 }
 
 /** Added within [`NEW_WITHIN_DAYS`] of `now`. A date a little ahead of `now` is clock skew, and new; none is not. */
@@ -174,7 +203,7 @@ function servicesOf(catalog: readonly ConnectorInput[], drafts: readonly Draft[]
   ]
 }
 
-export function buildTown({ agents, connectors, reads, now }: TownInput): Town {
+export function buildTown({ agents, connectors, reads, now, active = new Set() }: TownInput): Town {
   const drafts = agents.map((a) => draft(a, reads.get(a.id))).toSorted(byLabel)
   const found = servicesOf(connectors, drafts, now)
   const alwaysOn = new Set(found.filter((s) => s.kind === 'always-on').map((s) => s.id))
@@ -202,6 +231,7 @@ export function buildTown({ agents, connectors, reads, now }: TownInput): Town {
     createdAt: a.created_at ?? null,
     isNew: isNew(a.created_at, now),
     services: state,
+    active: active.has(a.id),
     serviceIds: [...(usedBy.get(a.id) ?? [])].toSorted(
       (x, y) => (order.get(x) ?? 0) - (order.get(y) ?? 0),
     ),
