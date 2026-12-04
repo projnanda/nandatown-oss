@@ -1,7 +1,8 @@
 /**
  * The card under the Town map: what the selected building is and what it connects to, with links to its page and to
- * each building it connects. It reuses the tables' cells, so the map and the tables always say the same thing. Polite
- * live region: a screen reader hears each new selection.
+ * each building it connects. It reuses the tables' cells, so the map and the tables always say the same thing. Not a
+ * live region: the pressed building's name already says what it connects, and a live card would read out every
+ * change as reads stream in.
  */
 import { AgentLinkTo } from '@nasiko/features/agents/components/bits'
 import { displayStatus, STATUS } from '@nasiko/features/agents/status'
@@ -84,14 +85,18 @@ function Body({ town, selected }: { town: Town; selected: string | null }) {
     ? town.services.find((s) => `service:${s.id}` === selected)
     : undefined
   if (service) return <ServiceCard service={service} town={town} />
-  return <p className="text-muted-foreground">{copy.map.help}</p>
+  // The map's description already reads this to a screen reader.
+  return (
+    <p aria-hidden="true" className="text-muted-foreground">
+      {copy.map.help}
+    </p>
+  )
 }
 
 export function MapDetails({ town, selected }: { town: Town; selected: string | null }) {
   return (
     <section
       aria-label={copy.details.label}
-      aria-live="polite"
       className="flex flex-col gap-2 rounded-lg border bg-card p-4 text-sm"
     >
       <Body town={town} selected={selected} />

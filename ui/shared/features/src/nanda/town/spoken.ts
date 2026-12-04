@@ -17,7 +17,8 @@ function uses(a: TownAgent): string {
 
 function usedBy(s: TownService, complete: boolean): string {
   if (s.kind === 'always-on') return names.usedByEvery
-  if (s.agentIds.length > 0) return names.usedBy(s.agentIds.length)
+  if (s.agentIds.length > 0)
+    return complete ? names.usedBy(s.agentIds.length) : names.usedBySoFar(s.agentIds.length)
   return complete ? names.usedByNone : names.usedByUnknown
 }
 

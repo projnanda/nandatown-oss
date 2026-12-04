@@ -11,3 +11,6 @@ export const FUTURE_SKEW_MS = 86_400_000
 
 /** At most this many per-agent service reads in flight, like the MCP tab's tool reads (`TOOL_READ_CONCURRENCY`). */
 export const TOWN_READ_CONCURRENCY = 4
+
+/** How far a selection on the map draws back what it does not connect to (opacity). Names stay readable. */
+export const DRAWN_BACK = { building: 0.3, road: 0.12, name: 0.6 } as const

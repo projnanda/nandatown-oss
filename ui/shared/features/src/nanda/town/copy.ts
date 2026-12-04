@@ -71,6 +71,7 @@ export const copy = {
     usesPending: 'services not read yet',
     usesFailed: 'services could not be read',
     usedBy: (n: number) => `used by ${count(n, 'agent', 'agents')}`,
+    usedBySoFar: (n: number) => `used by ${count(n, 'agent', 'agents')} so far, still checking`,
     usedByEvery: 'used by every deployed agent',
     usedByNone: 'no agent uses it yet',
     usedByUnknown: 'users not known yet',

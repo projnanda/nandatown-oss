@@ -337,7 +337,11 @@ describe('Town map', () => {
     serveTown()
     const { queryClient } = renderApp('/town')
     const drawing = await map()
-    act(() => within(drawing).getByRole('button', { name: /^support,/ }).focus())
+    act(() =>
+      within(drawing)
+        .getByRole('button', { name: /^support,/ })
+        .focus(),
+    )
     serveTown(false, ['support'])
     await act(() => queryClient.invalidateQueries())
     await waitFor(() =>

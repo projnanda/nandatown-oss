@@ -8,6 +8,7 @@ import { up, pts, ground, type Pt } from './iso'
 import { FOOT, peakOf, type Placed } from './layout'
 import { FLAG_HEIGHT, SHAPE } from './shapes'
 import { faces, TONES, type Tone } from './tones'
+import { DRAWN_BACK } from './tuning'
 
 const SEAM = { stroke: 'var(--card)', strokeWidth: 0.75, strokeLinejoin: 'round' } as const
 
@@ -129,7 +130,7 @@ export function Building({
       data-tone={tone}
       data-unused={unused ? '' : undefined}
       data-dimmed={dimmed ? '' : undefined}
-      opacity={dimmed ? 0.3 : 1}
+      opacity={dimmed ? DRAWN_BACK.building : 1}
     >
       <g opacity={unused ? 0.45 : 1}>
         <Box corners={corners} wall={wall} tone={tone} />

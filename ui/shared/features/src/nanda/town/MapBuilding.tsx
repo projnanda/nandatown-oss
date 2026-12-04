@@ -1,9 +1,10 @@
 /**
  * A building on the Town map as a button: it toggles the selection on click, Enter or Space, moves focus with the
- * arrow keys (the map is one tab stop), and outlines itself when selected or keyboard-focused, along its own
- * silhouette rather than a box.
+ * arrow keys (the map is one tab stop), and outlines itself when selected, along its own silhouette. The keyboard
+ * focus ring is drawn above everything by the map (`FocusRing`), so no nearer building or name covers it. Handlers take
+ * the building's key, so they stay the same between renders and an unchanged building is not drawn again.
  */
-import type { KeyboardEvent } from 'react'
+import type { FocusEvent, KeyboardEvent } from 'react'
 import { Building } from './Building'
 import { pts } from './iso'
 import { outlineOf, type Placed } from './layout'
@@ -19,7 +20,7 @@ export function MapBuilding({
   onToggle,
   onKey,
   onFocus,
-  register,
+  onBlur,
 }: {
   placed: Placed
   /** What it says to a screen reader (`spokenNames`). */
@@ -30,42 +31,36 @@ export function MapBuilding({
   selected: boolean
   /** The one building in the tab order. */
   tabbable: boolean
-  onToggle: () => void
-  onKey: (event: KeyboardEvent) => void
-  onFocus: () => void
-  register: (el: SVGGElement | null) => void
+  onToggle: (key: string) => void
+  onKey: (event: KeyboardEvent, key: string) => void
+  onFocus: (key: string) => void
+  onBlur: (event: FocusEvent<Element>) => void
 }) {
-  const outline = pts(outlineOf(placed))
+  const { key } = placed
   return (
     <g
-      ref={register}
+      data-button={key}
       role="button"
       aria-label={name}
       aria-pressed={selected}
       tabIndex={tabbable ? 0 : -1}
-      onClick={onToggle}
-      onKeyDown={onKey}
-      onFocus={onFocus}
-      className="group cursor-pointer focus:outline-none"
+      onClick={() => onToggle(key)}
+      onKeyDown={(event) => onKey(event, key)}
+      onFocus={() => onFocus(key)}
+      onBlur={onBlur}
+      className="cursor-pointer focus:outline-none"
     >
       <Building placed={placed} isNew={isNew} unused={unused} dimmed={dimmed} />
       {selected ? (
+        // The selection is a dark outline, not the pale --accent fill, which would vanish as a stroke on --muted ground.
         <polygon
-          points={outline}
+          points={pts(outlineOf(placed))}
           fill="none"
           stroke="var(--foreground)"
           strokeWidth={2}
           strokeLinejoin="round"
         />
       ) : null}
-      <polygon
-        points={outline}
-        fill="none"
-        stroke="var(--ring)"
-        strokeWidth={2}
-        strokeDasharray="4 2"
-        className="invisible group-focus-visible:visible"
-      />
     </g>
   )
 }
