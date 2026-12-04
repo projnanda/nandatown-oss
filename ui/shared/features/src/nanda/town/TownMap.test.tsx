@@ -74,7 +74,10 @@ function serveTown(pending = false, drop: readonly string[] = [], running: reado
         status: 'running',
         created_at: daysAgo(0),
       }))
-      return HttpResponse.json({ data: !status || status === 'running' ? data : [], total: data.length })
+      return HttpResponse.json({
+        data: !status || status === 'running' ? data : [],
+        total: data.length,
+      })
     }),
     http.get('/api/mcp/agents/:agentId/my-connections', async ({ params }) => {
       if (pending) await delay('infinite')

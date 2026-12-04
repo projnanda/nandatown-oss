@@ -60,8 +60,15 @@ export const copy = {
   },
   /** What each building says when it is focused: what it is, then what it connects. */
   names: {
-    agent: (label: string, status: string, isNew: boolean, uses: string) =>
-      [label, 'agent', status.toLowerCase(), ...(isNew ? ['new'] : []), uses].join(', '),
+    agent: (label: string, status: string, isNew: boolean, active: boolean, uses: string) =>
+      [
+        label,
+        'agent',
+        status.toLowerCase(),
+        ...(isNew ? ['new'] : []),
+        ...(active ? ['active now'] : []),
+        uses,
+      ].join(', '),
     service: (label: string, kind: string, isNew: boolean, usedBy: string) =>
       [label, kind, ...(isNew ? ['new'] : []), usedBy].join(', '),
     harnesses: (n: number) =>
@@ -84,6 +91,7 @@ export const copy = {
     usedBy: 'Used by',
     added: 'Added',
     agent: 'Agent',
+    activeNow: 'Active now',
     harnesses: (n: number) =>
       `${n === 1 ? 'This coding harness brings' : `These ${n} coding harnesses bring`} their own MCP setup, so they use no gateway services. The Table view lists each one.`,
   },
@@ -98,11 +106,14 @@ export const copy = {
       alwaysOn: 'Always on, for every deployed agent',
       road: 'Road: the agent uses the service; a dot marks where it lands',
       unused: 'Faint, dashed roof: no agent uses it yet',
+      traffic: 'Moving dots: the agent is handling a request right now',
       flag: `Flag: new in the last ${NEW_WITHIN_DAYS} days`,
     },
   },
   agents: {
     heading: 'Agents',
+    /** After the status, for an agent handling a request right now. */
+    activeNow: 'Active now',
     caption: 'Agents: what runs as an agent, and the services each one uses',
     columns: {
       agent: 'Agent',

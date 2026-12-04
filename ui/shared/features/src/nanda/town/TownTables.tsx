@@ -55,7 +55,12 @@ export function AgentsTable({ town }: { town: Town }) {
               <TableCell className="max-w-[28rem] whitespace-normal">
                 <Does agent={a} />
               </TableCell>
-              <TableCell>{STATUS[displayStatus(a.status, a.harness)].label}</TableCell>
+              <TableCell>
+                {[
+                  STATUS[displayStatus(a.status, a.harness)].label,
+                  ...(a.active ? [copy.agents.activeNow] : []),
+                ].join(' · ')}
+              </TableCell>
               <TableCell className="whitespace-normal">
                 <AgentServices agent={a} services={services} hasAlwaysOn={hasAlwaysOn} />
               </TableCell>

@@ -14,6 +14,7 @@ import { HARNESSES, layoutTown, type Placed, type TownLayout } from './layout'
 import { MapBuilding } from './MapBuilding'
 import { MapDetails } from './MapDetails'
 import { Captions, FocusRing, Ground, Labels, RoadsOver, RoadsUnder } from './MapLayers'
+import { Traffic } from './Traffic'
 import type { Town } from './model'
 import { spokenNames } from './spoken'
 import { TownLegend } from './TownLegend'
@@ -125,6 +126,7 @@ function Drawing({ town, layout }: { town: Town; layout: TownLayout }) {
           <RoadsUnder roads={layout.roads} lights={lights} />
           <Buildings town={town} buildings={layout.buildings} lights={lights} pick={pick} />
           <RoadsOver roads={layout.roads} lights={lights} />
+          <Traffic roads={layout.roads} town={town} lights={lights} />
           <Labels buildings={layout.buildings} name={label} lights={lights} onPick={pick.pick} />
           <Captions layout={layout} />
           <FocusRing building={layout.buildings.find((b) => b.key === pick.current)} />
