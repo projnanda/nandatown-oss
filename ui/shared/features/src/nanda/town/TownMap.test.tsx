@@ -3,7 +3,7 @@
  * per link with its ends marked, New flags, idle agents and unused services marked, the legend, the scroll region, and
  * the switch to the table view, kept in the URL.
  */
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { delay, http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
@@ -70,7 +70,7 @@ function serveTown(pending = false) {
   )
 }
 
-const map = () => screen.findByRole('img', { name: copy.map.label(2, 1, 4, 3) })
+const map = () => screen.findByRole('group', { name: copy.map.label(2, 1, 4, 3) })
 
 describe('Town map', () => {
   it('is the default view, and draws every agent and service with a road per link', async () => {
@@ -110,7 +110,7 @@ describe('Town map', () => {
     serveTown(true)
     renderApp('/town')
     // No read has answered, so no roads yet: the name counts 0.
-    const drawing = await screen.findByRole('img', { name: copy.map.label(2, 1, 4, 0) })
+    const drawing = await screen.findByRole('group', { name: copy.map.label(2, 1, 4, 0) })
     expect(drawing.querySelector('[data-building="service:crm"]')).toBeInTheDocument()
     expect(drawing.querySelectorAll('[data-unused]')).toHaveLength(0)
   })
@@ -146,7 +146,7 @@ describe('Town map', () => {
     await waitFor(() => expect(router.state.location.search).toEqual({ view: 'table' }))
     // The map's panel leaves after its exit transition (Base UI), a tick after the tables arrive.
     await waitFor(() =>
-      expect(screen.queryByRole('img', { name: copy.map.label(2, 1, 4, 3) })).toBeNull(),
+      expect(screen.queryByRole('group', { name: copy.map.label(2, 1, 4, 3) })).toBeNull(),
     )
     await userEvent.click(screen.getByRole('tab', { name: copy.views.map }))
     await waitFor(() => expect(router.state.location.search).toEqual({}))
@@ -161,5 +161,108 @@ describe('Town map', () => {
       'aria-selected',
       'true',
     )
+  })
+
+  it('names every building as a button that says what it is and what it connects', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    for (const name of [
+      'Billing bot, agent, running, new, uses 2 services',
+      'support, agent, parked, uses 1 service',
+      '1 coding harness, their own MCP setup',
+      'Stripe, MCP server, used by 1 agent',
+      'Zendesk, MCP server, used by 2 agents',
+      'Workspace, always on, used by every deployed agent',
+      'Unused CRM, MCP server, no agent uses it yet',
+    ])
+      expect(within(drawing).getByRole('button', { name })).toBeInTheDocument()
+    expect(drawing).toHaveAccessibleDescription(copy.map.help)
+  })
+
+  it('selects a building: lights its roads, dims the rest, and describes it below', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    const billing = within(drawing).getByRole('button', { name: /^Billing bot,/ })
+    await userEvent.click(billing)
+    expect(billing).toHaveAttribute('aria-pressed', 'true')
+    const lit = [...drawing.querySelectorAll('[data-road][data-lit]')].map((r) =>
+      r.getAttribute('data-road'),
+    )
+    expect(lit).toEqual(['billing->stripe', 'billing->zendesk'])
+    expect(drawing.querySelector('[data-building="agent:support"]')).toHaveAttribute('data-dimmed')
+    expect(drawing.querySelector('[data-building="service:stripe"]')).not.toHaveAttribute(
+      'data-dimmed',
+    )
+
+    const details = screen.getByRole('region', { name: copy.details.label })
+    expect(within(details).getByRole('heading', { name: 'Billing bot' })).toBeInTheDocument()
+    expect(within(details).getByRole('link', { name: 'Billing bot' })).toHaveAttribute(
+      'href',
+      '/agents/billing',
+    )
+    expect(within(details).getByRole('link', { name: 'Stripe' })).toHaveAttribute('href', '/mcp/stripe')
+    expect(within(details).getByRole('link', { name: 'Zendesk' })).toBeInTheDocument()
+
+    await userEvent.click(billing)
+    expect(billing).toHaveAttribute('aria-pressed', 'false')
+    expect(drawing.querySelectorAll('[data-dimmed]')).toHaveLength(0)
+    expect(within(details).getByText(copy.map.help)).toBeInTheDocument()
+  })
+
+  it('describes a service and the agents that use it', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    await userEvent.click(within(drawing).getByRole('button', { name: /^Zendesk,/ }))
+    const details = screen.getByRole('region', { name: copy.details.label })
+    expect(within(details).getByRole('heading', { name: 'Zendesk' })).toBeInTheDocument()
+    expect(within(details).getByRole('link', { name: 'Billing bot' })).toHaveAttribute(
+      'href',
+      '/agents/billing',
+    )
+    expect(within(details).getByRole('link', { name: 'support' })).toBeInTheDocument()
+    const lit = [...drawing.querySelectorAll('[data-road][data-lit]')].map((r) =>
+      r.getAttribute('data-road'),
+    )
+    expect(lit).toEqual(['billing->zendesk', 'support->zendesk'])
+  })
+
+  it('explains the coding harnesses when their building is selected', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    await userEvent.click(within(drawing).getByRole('button', { name: /coding harness/ }))
+    const details = screen.getByRole('region', { name: copy.details.label })
+    expect(within(details).getByText(copy.details.harnesses(1))).toBeInTheDocument()
+  })
+
+  it('is one tab stop: arrows move between buildings, Enter selects, Escape clears', async () => {
+    serveTown()
+    renderApp('/town')
+    const drawing = await map()
+    const buttons = within(drawing).getAllByRole('button')
+    expect(buttons.filter((b) => b.getAttribute('tabindex') === '0')).toHaveLength(1)
+    const first = within(drawing).getByRole('button', { name: /^Billing bot,/ })
+    expect(first).toHaveAttribute('tabindex', '0')
+    act(() => first.focus())
+
+    await userEvent.keyboard('{ArrowRight}')
+    const support = within(drawing).getByRole('button', { name: /^support,/ })
+    expect(support).toHaveFocus()
+    expect(support).toHaveAttribute('tabindex', '0')
+    expect(first).toHaveAttribute('tabindex', '-1')
+    await userEvent.keyboard('{Enter}')
+    expect(support).toHaveAttribute('aria-pressed', 'true')
+
+    await userEvent.keyboard('{End}')
+    expect(within(drawing).getByRole('button', { name: /^Zendesk,/ })).toHaveFocus()
+    await userEvent.keyboard('{Escape}')
+    expect(within(drawing).queryAllByRole('button', { pressed: true })).toHaveLength(0)
+    await userEvent.keyboard('{Home}')
+    expect(first).toHaveFocus()
+    await userEvent.keyboard('{ArrowLeft}')
+    expect(first).toHaveFocus()
   })
 })
