@@ -36,10 +36,7 @@ pub(crate) fn llm_error(e: GatewayError) -> LlmError {
         GatewayError::Provider { status, .. } => Some(status.as_u16()),
         _ => None,
     };
-    LlmError {
-        status,
-        message: e.to_string(),
-    }
+    LlmError::failed(status, e.to_string())
 }
 
 /// Vectors from an OpenAI-shaped embeddings response, in input order.
@@ -68,10 +65,9 @@ impl LlmBackend for RouterBackend {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, LlmError> {
         let inbound = inbound_for(InboundFormat::OpenAi);
-        let req: ChatRequest = inbound.parse_chat(body).map_err(|e| LlmError {
-            status: Some(400),
-            message: e.to_string(),
-        })?;
+        let req: ChatRequest = inbound
+            .parse_chat(body)
+            .map_err(|e| LlmError::failed(Some(400), e.to_string()))?;
         let resp = self
             .llm
             .chat(&platform_call(call), req)
@@ -137,6 +133,7 @@ impl LlmBackend for RouterBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nasiko_orchestrator::llm_backend::LlmFailure;
 
     fn resp(items: serde_json::Value) -> EmbeddingsResponse {
         serde_json::from_value(serde_json::json!({"data": items, "model": "m"})).unwrap()
@@ -157,11 +154,11 @@ mod tests {
             status: axum::http::StatusCode::BAD_REQUEST,
             message: "response_format unavailable".into(),
         });
-        assert_eq!(e.status, Some(400));
+        assert_eq!(e.kind, LlmFailure::Provider(400));
         assert!(e.message.contains("response_format"));
         assert_eq!(
-            llm_error(GatewayError::Upstream("down".into())).status,
-            None
+            llm_error(GatewayError::Upstream("down".into())).kind,
+            LlmFailure::Transport
         );
     }
 

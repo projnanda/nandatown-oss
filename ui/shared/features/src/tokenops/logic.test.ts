@@ -641,6 +641,7 @@ describe('dedupeCatalog (step 0 drift 1: overlapping open pricing rows)', () => 
     effective_from: from,
     effective_until: null,
     pricing_available: true,
+    is_voice: false,
   })
   it('keeps one entry per model, the row with the latest effective_from', () => {
     const [g] = dedupeCatalog([
