@@ -248,7 +248,7 @@ Each phase ships as a series of small pull requests from `nanda/<phase>-<slice>`
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 0 | This document, empty crates, hook check, CI, recorded reference data (no Python code) | In progress |
-| 1 | `nanda-records`, `nanda-identity`, `nanda-evidence`, and the CLI `evidence` and `identity` commands | Not started |
+| 1 | `nanda-records`, `nanda-identity`, `nanda-evidence`, and the CLI `evidence` and `identity` commands | In progress: `nanda-records` done; `nanda-identity` ids, signing and grants done, its key store next |
 | 2 | **Milestone 1:** `nanda-path`, `nandatown test`, the server API and storage, and the Evaluations tab | Not started |
 | 3 | `nanda-lab`, `nandatown sim`, the Lab page | Not started |
 | 4 | `nanda-track`, `nanda-track-sqlite`, `nandatown track` | Not started |

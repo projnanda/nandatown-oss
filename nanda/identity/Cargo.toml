@@ -1,0 +1,11 @@
+[package]
+name = "nanda-identity"
+description = "NANDA Town portable identity: did:town ids, Ed25519 signing over canonical JSON, run grants and session proofs"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+hex = { workspace = true }
+nanda-records = { workspace = true }
+ring = { workspace = true }
+thiserror = { workspace = true }
