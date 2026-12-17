@@ -1,0 +1,8 @@
+{
+  "description": "A measurements key holds U+1F600, outside the Basic Multilingual Plane. Keys must be printable ASCII.",
+  "key": "rfc8032-test1",
+  "input": "{\n  \"schema_version\": \"0.2.0\",\n  \"record_id\": \"01J9ZQ8F2M4K7X9V3B5N6R8T0Y\",\n  \"type\": \"liveness\",\n  \"subject\": {\n    \"kind\": \"supplier\",\n    \"id\": \"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK\",\n    \"display_name\": \"Aurora Compute Zürich\"\n  },\n  \"observer\": {\n    \"id\": \"did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw\",\n    \"key_id\": \"did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw\",\n    \"admission_ref\": \"admission:0x1122aabb\"\n  },\n  \"claim\": {\n    \"capability\": \"storage.read\"\n  },\n  \"observation\": {\n    \"observed_at\": \"2026-07-25T08:15:00Z\",\n    \"method\": \"http_probe\",\n    \"result\": \"fulfilled\",\n    \"measurements\": {\n      \"😀_count\": 1,\n      \"n_probes\": 500,\n      \"n_success\": 497,\n      \"p50_latency_ms\": 45\n    }\n  },\n  \"signature_alg\": \"ed25519\"\n}\n",
+  "expect": "reject",
+  "reject_at": "schema",
+  "reason": "non_ascii_key"
+}

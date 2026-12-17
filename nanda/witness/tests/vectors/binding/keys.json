@@ -1,0 +1,30 @@
+{
+  "derivation": "seed = sha256('agent-evidence-schema/binding/' + name)",
+  "keys": [
+    {
+      "name": "proxy",
+      "seed_hex": "1c45bfcca8cb0aee8cb3015f4440b2d515975a50fd32d1cafb39cd95c9ac0095",
+      "did_key": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+    },
+    {
+      "name": "caller",
+      "seed_hex": "9c65e59fc101c96c05b380e6dea5a44fc72cd8fd81678461d386643e93ebef34",
+      "did_key": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    {
+      "name": "stranger",
+      "seed_hex": "9618b1af3b8e0909474ceef7cca7f5cda162a1cb8280283f46453369f2a605d6",
+      "did_key": "did:key:z6Mkt8CeWdxffWNMPDkqM7zAFxx44soJfhXUyZmjuQ6YRUYe"
+    },
+    {
+      "name": "fake-proxy",
+      "seed_hex": "4d761cfaa1faa1beb13d44d54fee63b3436761c2975a7f4bf3b92a43a4488b76",
+      "did_key": "did:key:z6MkqmYZ2513cQdh96J9Ne8DGECeDG7KYAiPhFsw9c24oNCk"
+    },
+    {
+      "name": "subject",
+      "seed_hex": "5f2e6a66b75092d07adfb38f4823c47e1a8c544bc4b8aaa109500e07b45125f8",
+      "did_key": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe"
+    }
+  ]
+}

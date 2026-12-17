@@ -1,0 +1,72 @@
+{
+  "kind": "check",
+  "description": "The witness ref is the number 1 and the rating ref is true. Only equal strings match.",
+  "trusted_proxies": [
+    "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+  ],
+  "witness": {
+    "schema_version": "0.2.0",
+    "record_id": "01JB0000000000000000000W01",
+    "type": "interaction_witness",
+    "subject": {
+      "kind": "supplier",
+      "id": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe",
+      "card_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "deployment_id": "kajota-labs/payments/eu-west-1"
+    },
+    "observer": {
+      "id": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i",
+      "key_id": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+    },
+    "claim": {
+      "capability": "payment.transfer"
+    },
+    "interaction": {
+      "ref": 1,
+      "caller": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    "observation": {
+      "observed_at": "2026-12-01T10:00:00Z",
+      "method": "proxy_witness",
+      "result": "fulfilled",
+      "measurements": {
+        "latency_ms": 412
+      }
+    },
+    "signature_alg": "ed25519",
+    "signature": "base64:1YwdlxfqikHGWaTRuXKalRHmCZFwdMJ8aTscfAcoHBtTJCZMSDvpQTqv8oNJZDyH/OMUF0XJET6+sUGbhfx+CQ=="
+  },
+  "report": {
+    "schema_version": "0.2.0",
+    "record_id": "01JB0000000000000000000R01",
+    "type": "outcome_report",
+    "subject": {
+      "kind": "supplier",
+      "id": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe",
+      "card_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "deployment_id": "kajota-labs/payments/eu-west-1"
+    },
+    "observer": {
+      "id": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J",
+      "key_id": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    "claim": {
+      "capability": "payment.transfer"
+    },
+    "interaction": {
+      "ref": true,
+      "witness": "sha256:2b1eb11950b328678be578561ea5e413bb8c7305fcb9c68788985abdac89b5a9"
+    },
+    "observation": {
+      "observed_at": "2026-12-01T10:05:00Z",
+      "method": "transaction_outcome",
+      "result": "fulfilled"
+    },
+    "signature_alg": "ed25519",
+    "signature": "base64:DHSo/AH3rM8v+4tK4bCYvpIxe0y6j4E4D+nJnD2n5qWuXcnx97bNfYHJltPelY/fJJ1Db4h7MSDhQpvKGgePCg=="
+  },
+  "expect": {
+    "bound": false,
+    "includes": "interaction_mismatch"
+  }
+}
