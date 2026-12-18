@@ -82,6 +82,41 @@ pub async fn handle_request(
     verified_flow_id: Option<&str>,
     session_mode: Option<nasiko_types::session_mode::SessionMode>,
 ) -> Option<Value> {
+    handle_bound_request(
+        state,
+        user_id,
+        agent_id,
+        body,
+        RequestContext {
+            traceparent,
+            verified_flow_id,
+            session_mode,
+            holder_http: None,
+        },
+    )
+    .await
+}
+
+/// Native request context; legacy/internal callers retain the unbound wrapper.
+pub struct RequestContext<'a> {
+    pub traceparent: Option<&'a str>,
+    pub verified_flow_id: Option<&'a str>,
+    pub session_mode: Option<nasiko_types::session_mode::SessionMode>,
+    pub holder_http: Option<&'a nanda_action_gate::HttpContext>,
+}
+pub async fn handle_bound_request(
+    state: &McpState,
+    user_id: Uuid,
+    agent_id: Uuid,
+    body: &Value,
+    context: RequestContext<'_>,
+) -> Option<Value> {
+    let RequestContext {
+        traceparent,
+        verified_flow_id,
+        session_mode,
+        holder_http,
+    } = context;
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     let Some(req_id) = body.get("id").cloned() else {
@@ -130,7 +165,9 @@ pub async fn handle_request(
         }
         None => None,
     };
-    let access = EffectiveAccess::new(&perms, &entitlement).with_mode(limits.as_ref());
+    let access = EffectiveAccess::new(&perms, &entitlement)
+        .with_mode(limits.as_ref())
+        .with_holder_http(holder_http);
     let mut resolved = match session::resolve_session(state, user_id).await {
         Ok(r) => r,
         Err(e) => return Some(err(&req_id, e.json_rpc_code(), e.to_json_rpc().message)),
@@ -1685,6 +1722,63 @@ async fn call_routed_tool(
         (original.clone(), arguments.clone())
     };
 
+    // NANDA protected calls pass all existing native permission/HITL checks
+    // above, then use the same native transport with automatic resends disabled.
+    if let Some(gate) = &state.action_gate {
+        let call = nanda_action_gate::Call {
+            owner: user_id,
+            generic_transport: server.kind == ServerType::Mcp,
+            agent: access.perms.agent_id,
+            connector: server.connector_id,
+            endpoint: server.url.clone(),
+            flow: verified_flow_id.map(str::to_owned),
+            tool: original.clone(),
+            arguments: arguments.clone(),
+            http: access.holder_http.cloned(),
+        };
+        match gate.admit(&call).await {
+            Err(reason) => return err(req_id, codes::TOOL_BLOCKED, reason),
+            Ok(nanda_action_gate::Admission::Unprotected) => {}
+            Ok(nanda_action_gate::Admission::Replay(replay)) => {
+                return ok(
+                    req_id,
+                    json!({
+                "content":[{"type":"text","text":replay.to_string()}],"structuredContent":replay}),
+                );
+            }
+            Ok(nanda_action_gate::Admission::Send(permit)) => {
+                let response = state
+                    .providers
+                    .mcp
+                    .call_tool_once(
+                        server,
+                        req_id,
+                        &original,
+                        &permit.arguments,
+                        DEFAULT_CALL_TIMEOUT,
+                        outbound_traceparent,
+                    )
+                    .await;
+                let retained = gate.retain(permit, response.as_ref().ok().cloned()).await;
+                if retained.is_err() {
+                    return err(
+                        req_id,
+                        codes::INTERNAL_ERROR,
+                        "action claimed; response retention unavailable; reconcile the same operation",
+                    );
+                }
+                return match response {
+                    Ok(value) => value,
+                    Err(_) => err(
+                        req_id,
+                        codes::INTERNAL_ERROR,
+                        "action outcome unknown; reconcile the same operation; no automatic resend",
+                    ),
+                };
+            }
+        }
+    }
+
     tracing::info!(tool = %tool_name, forwarded_as = %forward_name, kind = ?server.kind, "routing tool call");
     tool_span::record_server(&Span::current(), server);
 
@@ -2565,6 +2659,7 @@ mod tests {
             redis::Client::open("redis://127.0.0.1:1/").expect("lazy redis client"),
         );
         McpState {
+            action_gate: None,
             db,
             redis,
             http_client: reqwest::Client::new(),
