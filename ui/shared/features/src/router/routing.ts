@@ -15,7 +15,9 @@ import type { AgentRouting, AttachBody, LlmConfig, ProviderCatalog, RoutingConfi
 export { sourceLabel } from './format'
 
 /** Providers the router speaks natively (llm-router resolver `is_builtin_provider`). */
-const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'gemini', 'openrouter'] as const
+const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'gemini', 'vertex', 'openrouter'] as const
+/** Built-ins a new config may pick: `vertex` runs on the server's own Google credentials, not a key a user saves. */
+const PICKABLE_BUILTINS = BUILTIN_PROVIDERS.filter((p) => p !== 'vertex')
 
 // ─── models, tiers and pins ─────────────────────────────────────────────────
 
@@ -138,7 +140,7 @@ export function isRoutable(provider: string, customLabels: readonly string[]): b
 /** Providers a new config may use: built-ins plus custom labels. */
 export function pickableProviders(customLabels: readonly string[]): string[] {
   return [
-    ...BUILTIN_PROVIDERS,
+    ...PICKABLE_BUILTINS,
     ...customLabels.filter((l) => !(BUILTIN_PROVIDERS as readonly string[]).includes(l)),
   ]
 }
@@ -450,34 +452,6 @@ export function configWarnings(c: RoutingConfig, ctx: WarnContext): string[] {
     if (off) out.push(copy.notInCatalog)
   }
   return out
-}
-
-// ─── Your agents: which rows fold (plans/feat-llm-router.md §4.2 amendment, 2026-09-28) ─────────────────────────────
-
-export interface AgentGroups<T> {
-  /** Rows that need a look: attached, overridden, no config, failed or pending reads, and rows just changed. */
-  shown: T[]
-  /** Rows that just follow your default: folded into one summary row (empty when not folding). */
-  folded: T[]
-}
-
-/**
- * Split rows into the ones that stay visible and the ones on your default, which fold once there are `min` of them.
- * Nothing folds while a filter or a search narrows the list (the viewer asked for those rows), and a row changed on
- * this page stays visible so it doesn't vanish into the group after its save.
- */
-export function groupAgentRows<T extends { agent: { id: string }; read: RowRead }>(
-  rows: readonly T[],
-  opts: { narrowed: boolean; recent: ReadonlySet<string>; min: number },
-): AgentGroups<T> {
-  const plain = (r: T) =>
-    r.read.state === 'ok' &&
-    r.read.routing.source === 'owner-default' &&
-    !r.read.routing.pinned_model &&
-    !opts.recent.has(r.agent.id)
-  const folded = opts.narrowed ? [] : rows.filter(plain)
-  if (folded.length < opts.min) return { shown: [...rows], folded: [] }
-  return { shown: rows.filter((r) => !plain(r)), folded }
 }
 
 /** Case-insensitive name match for the agents search (display name or raw name). */

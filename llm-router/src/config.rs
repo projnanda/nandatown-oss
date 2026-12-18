@@ -4,6 +4,8 @@
 //! can be promoted to a standalone binary later without dragging in the platform's
 //! full `Config`. Env-var *names* match the platform for deployment consistency.
 
+use crate::routing::price_gate::GateMode;
+
 /// Configuration for the LLM router, read from the environment.
 ///
 /// See `RUST_PLAN_V1.md` §5. All fields have sane defaults so `from_env` never fails;
@@ -95,6 +97,11 @@ pub struct GatewayConfig {
     /// Interval between Portkey price-book syncs (`model_pricing`). Prices move
     /// slowly — default 86400 (24 h).
     pub pricing_sync_interval_secs: u64,
+
+    /// Whether a model on a gated provider (Together, Novita, Mistral, Fireworks) must have a
+    /// price from a trusted source to be offered and served (`PRICE_GATE_MODE`:
+    /// `enforce` (default) | `warn` | `off`). See [`crate::routing::price_gate`].
+    pub price_gate_mode: GateMode,
 
     /// Provider base URLs (overridable for tests / self-hosted gateways).
     pub openai_api_base: String,
@@ -277,6 +284,7 @@ impl Default for GatewayConfig {
             attachment_max_bytes: 30 * 1024 * 1024,
             model_catalog_sync_interval_secs: 86_400,
             pricing_sync_interval_secs: 86_400,
+            price_gate_mode: GateMode::default(),
             openai_api_base: "https://api.openai.com/v1".into(),
             openai_max_tools: 128,
             anthropic_api_base: "https://api.anthropic.com/v1".into(),
@@ -453,6 +461,7 @@ impl GatewayConfig {
                 ],
                 d.pricing_sync_interval_secs,
             ),
+            price_gate_mode: env_parse_first(&["PRICE_GATE_MODE"], d.price_gate_mode),
             openai_api_base: normalize_openai_base(&env_or_first(
                 &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
                 &d.openai_api_base,
