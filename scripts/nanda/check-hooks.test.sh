@@ -17,6 +17,22 @@ fixture() {
   mkdir -p "$dir/nanda"
   cp "$repo/Cargo.toml" "$dir/Cargo.toml"
   cp -R "$repo/nanda/." "$dir/nanda/"
+  mkdir -p "$dir/server/src/agent_state"
+  cp "$repo/server/Cargo.toml" "$dir/server/Cargo.toml"
+  cp "$repo/server/src/lib.rs" "$dir/server/src/lib.rs"
+  cp "$repo/server/src/agent_state/mod.rs" "$dir/server/src/agent_state/mod.rs"
+  cp "$repo/server/src/agent_state/repo.rs" "$dir/server/src/agent_state/repo.rs"
+  cp "$repo/server/src/state.rs" "$dir/server/src/state.rs"
+  mkdir -p "$dir/server/src/nanda"
+  cp "$repo/server/src/nanda/actions.rs" "$dir/server/src/nanda/actions.rs"
+  mkdir -p "$dir/server/src/mcp/handlers"
+  cp "$repo/server/src/mcp/handlers/gateway.rs" "$dir/server/src/mcp/handlers/gateway.rs"
+  mkdir -p "$dir/mcp-gateway/src/provider"
+  cp "$repo/mcp-gateway/Cargo.toml" "$dir/mcp-gateway/Cargo.toml"
+  cp "$repo/mcp-gateway/src/state.rs" "$dir/mcp-gateway/src/state.rs"
+  cp "$repo/mcp-gateway/src/protocol.rs" "$dir/mcp-gateway/src/protocol.rs"
+  cp "$repo/mcp-gateway/src/permissions.rs" "$dir/mcp-gateway/src/permissions.rs"
+  cp "$repo/mcp-gateway/src/provider/generic.rs" "$dir/mcp-gateway/src/provider/generic.rs"
   printf '%s\n' "$dir"
 }
 
@@ -73,6 +89,21 @@ upstream_view() {
 }
 
 expect_pass "this repository" "$repo"
+
+for entry in 'server/src/mcp/handlers/gateway.rs|token_digest: nanda_action_gate::digest|native bearer hash binding' 'mcp-gateway/src/protocol.rs|http: access.holder_http.cloned|holder context admission binding' 'mcp-gateway/src/permissions.rs|pub holder_http: Option|per-request holder context' 'server/src/state.rs|crate::nanda::actions::from_env|native action gate installation' 'mcp-gateway/src/protocol.rs|gate.admit(&call).await|action claim before dispatch' 'mcp-gateway/src/protocol.rs|gate.retain(permit,|action response retention' 'mcp-gateway/src/provider/generic.rs|retry(reqwest::retry::never())|protected transport retry refusal'; do
+  file="${entry%%|*}"; rest="${entry#*|}"; line="${rest%%|*}"; reason="${rest#*|}"
+  dir="$(fixture "action-${failures}-${reason// /-}")"
+  drop_line "$dir/$file" "$line"
+  expect_fail "$reason removed" "$dir" "$reason"
+done
+
+
+for entry in 'server/src/nanda/actions.rs|nanda_earned_scope::EarnedScopeGuard|earned scope guard installation' 'server/src/nanda/actions.rs|earned_scope::routes|earned scope owner routes' 'server/src/nanda/actions.rs|Registry::record_block|earned scope refusal recording' 'nanda/action-gate/src/state.rs|params["nanda.earned-scope"]|earned scope signed decision reference'; do
+  file="${entry%%|*}"; rest="${entry#*|}"; line="${rest%%|*}"; reason="${rest#*|}"
+  dir="$(fixture "earned-${reason// /-}")"
+  drop_line "$dir/$file" "$line"
+  expect_fail "$reason removed" "$dir" "$reason"
+done
 
 dir="$(fixture members-dropped)"
 drop_line "$dir/Cargo.toml" '"nanda/*",'
@@ -169,6 +200,26 @@ else
   printf 'FAIL  merge simulation: upstream edits at the head or tail conflict with the hooks\n'
   failures=$((failures + 1))
 fi
+
+dir="$(fixture native-mount-dropped)"
+drop_line "$dir/server/src/lib.rs" '.merge(nanda::mount(&state))'
+expect_fail "native server mount dropped" "$dir" 'NANDA server mount'
+
+dir="$(fixture native-module-dropped)"
+drop_line "$dir/server/src/lib.rs" 'pub mod nanda;'
+expect_fail "native server module dropped" "$dir" 'NANDA server module'
+
+dir="$(fixture native-auth-bridge-dropped)"
+drop_line "$dir/server/src/agent_state/mod.rs" 'state_bridge.rs'
+expect_fail "native authentication bridge dropped" "$dir" 'native auth bridge'
+
+dir="$(fixture native-storage-bridge-dropped)"
+drop_line "$dir/server/src/agent_state/repo.rs" 'state_repository.rs'
+expect_fail "native storage bridge dropped" "$dir" 'native storage bridge'
+
+dir="$(fixture native-production-dependency-dropped)"
+drop_line "$dir/server/Cargo.toml" 'nanda-task-evidence ='
+expect_fail "native production dependency dropped" "$dir" 'nanda-task-evidence is missing'
 
 if [ "$failures" -ne 0 ]; then
   printf '\n%d check-hooks self-test(s) failed\n' "$failures"

@@ -77,7 +77,17 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
 | --- | --- | --- |
 | `Cargo.toml` | `"nanda/*",` first in `[workspace] members` | 0 |
 | `Cargo.toml` | one `# ─── Nandatown ───` block first in `[workspace.dependencies]`, ending at its first blank line | 0 |
-| `server/src/lib.rs` | `mod nanda;` and `.merge(nanda::mount(&state))` | 2 |
+| `server/src/lib.rs` | `pub mod nanda;` and `.merge(nanda::mount(&state))` | Native task evidence |
+| `server/Cargo.toml` | first Nandatown production dependency block for the task-evidence/signing crates | Native task evidence |
+| `server/src/agent_state/mod.rs` | contiguous path-module hook to NANDA-owned `state_bridge.rs` | Native task evidence |
+| `server/src/agent_state/repo.rs` | contiguous path-module hook to NANDA-owned `state_repository.rs` | Native task evidence |
+| `server/src/state.rs` | contiguous optional action-gate installation after native MCP state construction | ACT feature proposal |
+| `mcp-gateway/Cargo.toml` and `server/Cargo.toml` | Nandatown action-gate dependencies; existing signing crate is production-used | ACT feature proposal |
+| `mcp-gateway/src/state.rs` | optional action-gate trait handle, default absent | ACT feature proposal |
+| `server/src/mcp/handlers/gateway.rs` | bearer-authenticated immutable HTTP proof context and bound dispatch | Delegation feature proposal |
+| `mcp-gateway/src/permissions.rs` | optional per-request holder context | Delegation feature proposal |
+| `mcp-gateway/src/protocol.rs` | contiguous protected claim/send/retain branch after existing permission/HITL checks | ACT feature proposal |
+| `mcp-gateway/src/provider/generic.rs` | explicit protected single-send client/path, shared response parser | ACT feature proposal |
 | `ui/oss/app/src/edition.ts` | the `nandaLayer` entry in `layers` (agent tab and `lab` nav) | 2 |
 
 **Why the `Cargo.toml` hooks come first in their lists:**
@@ -89,8 +99,40 @@ the only ones allowed in synced files, and each stays contiguous so a sync can't
 - The hook check's self-test proves this with a merge simulation.
 
 After every upstream sync, `scripts/nanda/check-hooks.sh` (Phase 0) checks that each hook is
-still in place. Nothing else in `cli/`, `server/src/state.rs`, `server/src/openapi.rs`,
+still in place. Nothing else in `cli/`, `server/src/openapi.rs`,
 `ui/shared/app-core/src/shell/nav.ts` or the generated OpenAPI schema is edited.
+
+The optional [native task-evidence integration](NANDA_TASK_EVIDENCE.md) proposes
+the extra server dependency/auth/storage hooks listed above. It compiles its
+NANDA-owned adapters inside the existing private state modules to reuse native
+authentication, encryption and version locks without exposing an authenticated
+caller constructor or duplicating the store. These additional hooks require
+review with that feature; its presence is not a claim that broader Phase 2 or the
+native key-store work is complete. The hook self-test also removes each new hook
+in turn and requires a failure. Receipt keys remain explicit operator trust
+inputs; native identities/canonical bytes remain unchanged.
+
+The optional [ACT action gate](NANDA_ACTION_GATE.md) proposes the additional
+hooks above. Protected sends must cross admission after native permission checks
+and prevent resends inside transport; a preflight-only module cannot provide
+that boundary. These proposed hooks extend the earlier phase-zero restriction
+on editing `server/src/state.rs` and the gateway. They require feature review;
+the default absent gate preserves the native path. Hook tests remove admission,
+retention, retry refusal and installation in turn and require failure.
+
+The optional [bounded delegation](NANDA_DELEGATION.md) extends these proposed
+hooks with a trusted per-request HTTP context from the existing bearer handler.
+The public unbound dispatcher stays available; it cannot admit delegated effects.
+The native state credential bridge exposes scoped broker proposals, while owner
+activation stays under native user authentication. No renderer/run token changes
+or second runtime are included. Hook removal tests cover the context bindings.
+
+The optional [document disclosure](NANDA_DISCLOSURE.md) reuses the existing
+private state auth/storage bridge and owner journal. It adds an explicit document
+criterion and separate COSE content type; the sum profile remains unchanged.
+Its production dependency is included in the guarded Nandatown block. Private
+preparation is not a portable export, and current consent/import commit share
+one native PostgreSQL transaction.
 
 ## The twelve layers on this platform
 
@@ -271,3 +313,13 @@ Each phase ships as a series of small pull requests from `nanda/<phase>-<slice>`
 | `ui` | Opens the web UI's Lab page |
 
 The old top-level names stay as hidden aliases for one release after the cutover.
+
+## Earned Scope follow-up
+
+The optional [earned autonomy profile](NANDA_EARNED_SCOPE.md) reuses the native
+action guard, encrypted owner extension, ARP observations and existing dispatcher.
+It adds an owner-authenticated management module and guard registration inside
+NANDA-owned paths, and a dependency in the existing guarded NANDA block. The
+existing ACT AAE decision includes the coarse scope/level/mode reference. Hook
+checks protect guard installation, routes, refusal recording and that reference;
+no second runtime, Python sidecar or monetary policy is introduced.
