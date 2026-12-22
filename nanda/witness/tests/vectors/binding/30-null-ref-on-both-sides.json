@@ -1,0 +1,72 @@
+{
+  "kind": "check",
+  "description": "Both records have interaction.ref null. Null never matches.",
+  "trusted_proxies": [
+    "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+  ],
+  "witness": {
+    "schema_version": "0.2.0",
+    "record_id": "01JB0000000000000000000W01",
+    "type": "interaction_witness",
+    "subject": {
+      "kind": "supplier",
+      "id": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe",
+      "card_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "deployment_id": "kajota-labs/payments/eu-west-1"
+    },
+    "observer": {
+      "id": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i",
+      "key_id": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+    },
+    "claim": {
+      "capability": "payment.transfer"
+    },
+    "interaction": {
+      "ref": null,
+      "caller": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    "observation": {
+      "observed_at": "2026-12-01T10:00:00Z",
+      "method": "proxy_witness",
+      "result": "fulfilled",
+      "measurements": {
+        "latency_ms": 412
+      }
+    },
+    "signature_alg": "ed25519",
+    "signature": "base64:9o9SQU9IFmHvP5Q6lgj2cXXKFhaGPT8dO7D0j/UFyE+skSs7zrVA1XSrB2Oh5zoI8QwGmBQgfXGgESMA2k8bAg=="
+  },
+  "report": {
+    "schema_version": "0.2.0",
+    "record_id": "01JB0000000000000000000R01",
+    "type": "outcome_report",
+    "subject": {
+      "kind": "supplier",
+      "id": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe",
+      "card_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "deployment_id": "kajota-labs/payments/eu-west-1"
+    },
+    "observer": {
+      "id": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J",
+      "key_id": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    "claim": {
+      "capability": "payment.transfer"
+    },
+    "interaction": {
+      "ref": null,
+      "witness": "sha256:b2527eaab3cb0186ed704e6dc10074a38c9458d3c6b9765484478673d302d851"
+    },
+    "observation": {
+      "observed_at": "2026-12-01T10:05:00Z",
+      "method": "transaction_outcome",
+      "result": "fulfilled"
+    },
+    "signature_alg": "ed25519",
+    "signature": "base64:OfSkbqcvH1H4spJhsOJyWxzB8mUaf3DpETXAx5tHBT8ha5RfvLp2tBayn6H+sGisDYmu0eI2/J8Fh1WuLVSrAg=="
+  },
+  "expect": {
+    "bound": false,
+    "includes": "interaction_mismatch"
+  }
+}

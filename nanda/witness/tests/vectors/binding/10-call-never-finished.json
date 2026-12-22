@@ -1,0 +1,72 @@
+{
+  "kind": "check",
+  "description": "The proxy saw no final state, so there is no finished call to rate.",
+  "trusted_proxies": [
+    "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+  ],
+  "witness": {
+    "schema_version": "0.2.0",
+    "record_id": "01JB0000000000000000000W01",
+    "type": "interaction_witness",
+    "subject": {
+      "kind": "supplier",
+      "id": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe",
+      "card_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "deployment_id": "kajota-labs/payments/eu-west-1"
+    },
+    "observer": {
+      "id": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i",
+      "key_id": "did:key:z6MksxysdG8MJCS2nwDUHZxKKzXGVH4oBv4PvEFwsMn2J56i"
+    },
+    "claim": {
+      "capability": "payment.transfer"
+    },
+    "interaction": {
+      "ref": "urn:uuid:01890a5d-ac96-774b-bcce-b302099a8057",
+      "caller": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    "observation": {
+      "observed_at": "2026-12-01T10:00:00Z",
+      "method": "proxy_witness",
+      "result": "unreachable",
+      "measurements": {
+        "latency_ms": 412
+      }
+    },
+    "signature_alg": "ed25519",
+    "signature": "base64:J24vL2SjLNK40WiWPiEN/JsCTcokdSvzHODAtdVmEO/TT1uOLGF+WNBgJnm5I72ZP4v7KUPmZHiBAjemEyc+CQ=="
+  },
+  "report": {
+    "schema_version": "0.2.0",
+    "record_id": "01JB0000000000000000000R01",
+    "type": "outcome_report",
+    "subject": {
+      "kind": "supplier",
+      "id": "did:key:z6Mks6fETqs8ZKMfRDLC8GxGsQPSUh7n5ErtiW1BJWwrVPUe",
+      "card_hash": "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+      "deployment_id": "kajota-labs/payments/eu-west-1"
+    },
+    "observer": {
+      "id": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J",
+      "key_id": "did:key:z6MkqopcFMmmjodaNojM9jnooLCd7QtMbM2u1ynVxw9Anh9J"
+    },
+    "claim": {
+      "capability": "payment.transfer"
+    },
+    "interaction": {
+      "ref": "urn:uuid:01890a5d-ac96-774b-bcce-b302099a8057",
+      "witness": "sha256:69656f6e4d1399f14b961da424c5171759d065c51d24b3d6c94820492bd7a730"
+    },
+    "observation": {
+      "observed_at": "2026-12-01T10:05:00Z",
+      "method": "transaction_outcome",
+      "result": "fulfilled"
+    },
+    "signature_alg": "ed25519",
+    "signature": "base64:kjvFdZsC/qRpNYEe60ZMm0HW2vlun37bkdZSoS3/VH4pf/wNUjdot7gcssdxB6n6yHMRHEOiYnQGmS1V0tQ8Cg=="
+  },
+  "expect": {
+    "bound": false,
+    "includes": "interaction_incomplete"
+  }
+}
