@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
+use nasiko_evals::lang::{self, RepoFiles, go, python};
 use nasiko_evals::spec::{
-    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec,
+    self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec, Language,
 };
 use nasiko_evals::{TaskInstance, TaskStatus, diff, testlog};
 
@@ -20,16 +21,26 @@ use super::store::Store;
 /// `nasiko eval spec detect`: proposes and saves the build/test spec of a repo.
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
-    let slug = repo.slug();
-    let root = repo.root_files("HEAD")?;
-    let toolchain = ["rust-toolchain.toml", "rust-toolchain"]
-        .iter()
-        .find_map(|f| repo.file_at("HEAD", f).ok().flatten());
-    let mut spec = spec::propose(&repo.full_name(), &root, toolchain.as_deref())
-        .context("only Cargo (Rust) repositories are supported so far")?;
+    let mut spec = detect_spec(&repo)?
+        .context("only Cargo (Rust), Go module, Python and C repositories are supported so far")?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
-    store.save_spec(&slug, &spec)?;
+    store.save_spec(&repo.slug(), &spec)?;
     Ok(spec)
+}
+
+/// The spec proposed for the repository at `HEAD` ([`lang::detect`]), from every tracked path
+/// (so a Python project in a subfolder is found) and the few files detection reads.
+pub(super) fn detect_spec(repo: &Repo) -> Result<Option<EnvSpec>> {
+    let mut files = RepoFiles {
+        paths: repo.tracked_files("HEAD")?,
+        ..RepoFiles::default()
+    };
+    for path in lang::files_to_read(&files.paths) {
+        if let Some(text) = repo.file_at("HEAD", &path)? {
+            files.texts.insert(path, text);
+        }
+    }
+    Ok(lang::detect(&repo.full_name(), &files))
 }
 
 /// Inputs of `nasiko eval build`.
@@ -118,7 +129,7 @@ fn build_task(
         .as_deref()
         .context("the spec has no local_path; re-run `nasiko eval spec detect`")?;
     let repo = Repo::open(Path::new(repo_path))?;
-    let scope = test_scope(&repo, task)?;
+    let scope = test_scope(&repo, &spec, task)?;
     let env_tag = images::env_image_tag(&spec);
     if !containers.image_exists(&env_tag)? {
         let dir = scratch_dir(store, &task.instance_id, "env-image")?;
@@ -168,9 +179,22 @@ fn build_task(
     }))
 }
 
-/// The task's test scope, from the Cargo packages owning the files the fix and its tests change
-/// ([`spec::task_test_scope`]).
-fn test_scope(repo: &Repo, task: &TaskInstance) -> Result<Vec<String>> {
+/// The task's test scope: for Python, the test modules its hidden tests add or change
+/// ([`python::test_scope`]); for Rust, the Cargo packages owning the files the fix and its tests
+/// change ([`spec::task_test_scope`]); for C, none, as its build file runs every test.
+fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<String>> {
+    match spec.language {
+        Language::C => return Ok(Vec::new()),
+        Language::Python => {
+            return python::test_scope(&task.test_patch)?
+                .context("the task's tests change no test module, so it has none to run");
+        }
+        Language::Go => {
+            return go::test_scope(&task.patch, &task.test_patch)?
+                .context("no Go package owns the task's files, so it has no tests to run");
+        }
+        Language::Rust => {}
+    }
     let mut files = Vec::new();
     for (text, in_tests) in [(&task.patch, false), (&task.test_patch, true)] {
         for file in diff::parse_unified(text)? {
@@ -354,10 +378,14 @@ mod tests {
         let store = Store::new(EvalLayout::new(dir.path()));
         let fake = FakeContainers::default();
         let running = "     Running unittests src/lib.rs (target/debug/deps/c-0a1b)\n";
+        let done = "test result: ok.\n";
         *fake.outcomes.lock().expect("lock") = vec![
-            outcome(0, &format!("{running}test old ... ok\n")),
+            outcome(0, &format!("{running}test old ... ok\n{done}")),
             outcome(EXIT_BUILD, "error: could not compile"),
-            outcome(0, &format!("{running}test old ... ok\ntest new ... ok\n")),
+            outcome(
+                0,
+                &format!("{running}test old ... ok\ntest new ... ok\n{done}"),
+            ),
         ];
         let spec = spec::propose("o/r", &["Cargo.toml".into()], None).expect("rust");
         let task: TaskInstance =
@@ -386,6 +414,44 @@ mod tests {
             jobs.iter()
                 .all(|j| j.network == Network::None && j.limits.disk_mib == 2048)
         );
+    }
+
+    #[test]
+    fn gate_reads_c_tasks_by_their_ctest_results() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(EvalLayout::new(dir.path()));
+        let fake = FakeContainers::default();
+        let marker = nasiko_evals::testlog::C_TEST_EXIT_MARKER;
+        let add = "1/2 Test #1: test_add .........................   Passed    0.01 sec\n";
+        let sub = "2/2 Test #2: test_sub .........................   Passed    0.01 sec\n";
+        *fake.outcomes.lock().expect("lock") = vec![
+            outcome(0, &format!("{add}{marker}0\n")),
+            outcome(EXIT_BUILD, "error: implicit declaration of function 'sub'"),
+            outcome(0, &format!("{add}{sub}{marker}0\n")),
+        ];
+        let spec = nasiko_evals::lang::c::propose("o/c", &["CMakeLists.txt".into()]).expect("c");
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.eval_script = spec::eval_script(&spec, &[]);
+        task.log_parser = spec.log_parser.swebench_name().to_string();
+        let ctx = GateCtx {
+            store: &store,
+            containers: &fake,
+            task: &task,
+            spec: &spec,
+            limits: test_limits(&spec, 2048),
+        };
+        let run = |s, n| ctx.run(s, n).expect("runs");
+        let runs = GateRuns {
+            pristine: run(Setup::Pristine, 1),
+            before: vec![run(Setup::Before, 1)],
+            after: vec![run(Setup::After, 1)],
+        };
+        let GateVerdict::Reproducible(lists) = gate::judge(&runs) else {
+            panic!("reproducible");
+        };
+        assert_eq!(lists.fail_to_pass, vec!["test_sub"]);
+        assert_eq!(lists.pass_to_pass, vec!["test_add"]);
     }
 
     #[test]

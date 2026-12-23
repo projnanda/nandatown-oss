@@ -24,6 +24,9 @@ export const settingsSchema = z.looseObject({
   flow_timeout_secs: int,
   registry_url: text,
   catalog_tabs: text,
+  // Not form fields: read so a save sends them back unchanged (logic.ts `settingsBody`).
+  default_embedding_provider: text,
+  default_embedding_model: text,
 })
 export type Settings = z.infer<typeof settingsSchema>
 
@@ -79,3 +82,22 @@ export interface ComposioUpdate {
   clear_api_key?: boolean
   toolkits?: string[]
 }
+
+/**
+ * `GET /api/settings/mcp-catalog` and `PUT …/{slug}` (`oss/server/src/builtin_mcp.rs`): not in the OpenAPI spec. The
+ * built-in remote MCP servers; `enabled` means registered and shared with everyone, `agents_using` the agents that
+ * lose it when it is switched off.
+ */
+export const builtinMcpSchema = z.looseObject({
+  slug: z.string(),
+  display_name: z.string(),
+  description: z.string(),
+  logo_url: z.string(),
+  auth_type: z.string(),
+  enabled: z.boolean(),
+  registered: z.boolean(),
+  tool_count: z.number(),
+  agents_using: z.number(),
+})
+export const builtinMcpListSchema = z.array(builtinMcpSchema)
+export type BuiltinMcp = z.infer<typeof builtinMcpSchema>

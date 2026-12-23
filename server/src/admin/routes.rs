@@ -66,6 +66,8 @@ async fn deploy(
     claims: Claims,
     Json(req): Json<DeployRequest>,
 ) -> impl IntoResponse {
+    // The names X-ray treats as set by this deploy; never their values.
+    let caller_env_names: Vec<String> = req.env.keys().cloned().collect();
     // Start with env from request (inline -e flags)
     let mut env = req.env;
 
@@ -144,27 +146,32 @@ async fn deploy(
     // spec the coding-turn path builds (`coding::proxy::build_spec`). Resolving it
     // here means `nasiko deploy` of a registered coding agent brings its container
     // up correctly without the ad-hoc deploy request having to know the kind.
-    let (db_writable, db_writable_path, db_workload_kind) = match resolved_agent_id {
-        Some(agent_id) => match sqlx::query_as::<_, (bool, Option<String>, String)>(
-            "SELECT writable, writable_path, workload_kind FROM agents WHERE id = $1",
-        )
-        .bind(agent_id)
-        .fetch_optional(&state.db)
-        .await
-        {
-            // A missing row is a genuinely ad-hoc image with no catalog record —
-            // `false`/`agent` is correct there. A DB *error*, though, must NOT
-            // collapse to `false`: that would deploy a writable agent with no
-            // volume and then persist `writable=false`, the exact silent detach
-            // this block exists to prevent. Fail the deploy instead of guessing.
-            Ok(row) => row.unwrap_or((false, None, "agent".to_owned())),
-            Err(e) => {
-                tracing::error!(%e, %agent_id, "deploy: could not read writable from catalog");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-                    .into_response();
+    // The image the agent ran before this deploy, read here because the deploy rewrites it: X-ray
+    // checks an image it has not seen, and only checks a redeploy of the same one live.
+    let (db_writable, db_writable_path, db_workload_kind, previous_image) = match resolved_agent_id
+    {
+        Some(agent_id) => {
+            match sqlx::query_as::<_, (bool, Option<String>, String, Option<String>)>(
+                "SELECT writable, writable_path, workload_kind, image FROM agents WHERE id = $1",
+            )
+            .bind(agent_id)
+            .fetch_optional(&state.db)
+            .await
+            {
+                // A missing row is a genuinely ad-hoc image with no catalog record —
+                // `false`/`agent` is correct there. A DB *error*, though, must NOT
+                // collapse to `false`: that would deploy a writable agent with no
+                // volume and then persist `writable=false`, the exact silent detach
+                // this block exists to prevent. Fail the deploy instead of guessing.
+                Ok(row) => row.unwrap_or((false, None, "agent".to_owned(), None)),
+                Err(e) => {
+                    tracing::error!(%e, %agent_id, "deploy: could not read writable from catalog");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                        .into_response();
+                }
             }
-        },
-        None => (false, None, "agent".to_owned()),
+        }
+        None => (false, None, "agent".to_owned(), None),
     };
     // Prefer the self-describing request field (the CLI always sends it for a
     // coding agent, so a promote-then-deploy in one call is correct even before
@@ -285,6 +292,28 @@ async fn deploy(
                 let endpoint =
                     crate::agents::resolve_agent_url(&state.runtime, &status, &spec.container_id)
                         .await;
+                // Agent X-ray: the image's files (when not checked before), then the running
+                // agent. A coding agent serves no port, so there is nothing to knock on.
+                if workload_kind == nasiko_runtime::WorkloadKind::Agent {
+                    use crate::agents::xray_image::{
+                        Deployed, ImageAt, ImageCheck, spawn_deploy_check,
+                    };
+                    let check = ImageCheck {
+                        agent_id,
+                        actor_id: Some(owner_id),
+                        way_in: crate::agents::xray::WayIn::Deploy,
+                        image: ImageAt::Platform(spec.image.clone()),
+                        caller_env_names: caller_env_names.clone(),
+                        ports: spec.ports.clone(),
+                    };
+                    spawn_deploy_check(
+                        &state,
+                        check,
+                        previous_image.clone(),
+                        Deployed::now(endpoint.clone()),
+                    );
+                }
+
                 let image = spec.image.clone();
                 let owner_id = claims.user_uuid().ok();
                 // Persist the effective writable config so it survives on the
@@ -526,21 +555,67 @@ async fn lock_for_lifecycle(
     agent_id: Uuid,
     name: &str,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, axum::response::Response> {
-    let budget = std::time::Duration::from_secs(state.config.agent_wake_budget_secs());
-    let locked = async {
-        let mut tx = state.db.begin().await?;
-        crate::agent_wake::lock_agent(&mut tx, agent_id, std::time::Instant::now() + budget)
-            .await?;
-        Ok::<_, sqlx::Error>(tx)
-    };
-    locked.await.map_err(|e| {
+    take_lifecycle_lock(state, agent_id).await.map_err(|e| {
         tracing::warn!(%e, %name, "lifecycle: could not take the agent's lock");
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the agent is being started or parked, try again shortly",
-        )
-            .into_response()
+        busy_response()
     })
+}
+
+async fn take_lifecycle_lock(
+    state: &AppState,
+    agent_id: Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let budget = std::time::Duration::from_secs(state.config.agent_wake_budget_secs());
+    let mut tx = state.db.begin().await?;
+    crate::agent_wake::lock_agent(&mut tx, agent_id, std::time::Instant::now() + budget).await?;
+    Ok(tx)
+}
+
+fn busy_response() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the agent is being started or parked, try again shortly",
+    )
+        .into_response()
+}
+
+/// Why [`stop_agent`] did not stop an agent.
+#[derive(Debug)]
+pub enum StopError {
+    /// A wake or a park holds the agent's lifecycle lock; try again shortly.
+    Busy,
+    Runtime(nasiko_runtime::RuntimeError),
+}
+
+impl std::fmt::Display for StopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("the agent is being started or parked, try again shortly"),
+            Self::Runtime(e) => write!(f, "runtime error: {e}"),
+        }
+    }
+}
+
+/// Stops an agent: its workload scaled to zero under its lifecycle lock, and its row recorded
+/// `stopped`, which no call wakes (a parked agent wakes on its next call). The stop route and a
+/// distribution's own callers share it. `name` is the agent's catalog name.
+pub async fn stop_agent(state: &AppState, agent_id: Uuid, name: &str) -> Result<(), StopError> {
+    let _lock = take_lifecycle_lock(state, agent_id).await.map_err(|e| {
+        tracing::warn!(%e, %name, "lifecycle: could not take the agent's lock");
+        StopError::Busy
+    })?;
+    let id = ContainerId::from_uuid(agent_id);
+    match state.runtime.scale(&id, 0).await {
+        Ok(()) => {}
+        // No workload to scale down is a stopped agent whatever its row says: one parked before
+        // parking scaled workloads to zero, or one whose workload is gone while its row still
+        // says running. Refusing would leave it unstoppable, and every later stop failing the same.
+        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_)) => {}
+        Err(e) => return Err(StopError::Runtime(e)),
+    }
+    // By id: names are unique per owner only, so a name could record another user's agent.
+    record_status_of(state, agent_id, name, "stopped").await;
+    Ok(())
 }
 
 async fn stop(
@@ -552,26 +627,10 @@ async fn stop(
         Ok(agent_id) => agent_id,
         Err(resp) => return resp,
     };
-    let _lock = match lock_for_lifecycle(&state, agent_id, &name).await {
-        Ok(lock) => lock,
-        Err(resp) => return resp,
-    };
-    let id = ContainerId::from_uuid(agent_id);
-    let stopped = match state.runtime.scale(&id, 0).await {
-        // An agent parked before parking scaled workloads to zero has none to stop.
-        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_))
-            if is_parked(&state, agent_id).await =>
-        {
-            Ok(())
-        }
-        outcome => outcome,
-    };
-    match stopped {
-        Ok(()) => {
-            record_lifecycle_status(&state, &name, "stopped").await;
-            StatusCode::OK.into_response()
-        }
-        Err(e) => {
+    match stop_agent(&state, agent_id, &name).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(StopError::Busy) => busy_response(),
+        Err(StopError::Runtime(e)) => {
             tracing::error!(%e, %name, "stop: runtime error");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
@@ -662,7 +721,46 @@ struct RestartQuery {
     refresh: bool,
 }
 
+/// Restarts an agent, then puts the restart in the caller's activity (`crate::activity`).
 async fn restart(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(name): Path<String>,
+    Query(query): Query<RestartQuery>,
+) -> axum::response::Response {
+    let response = restart_agent(
+        State(state.clone()),
+        claims.clone(),
+        Path(name.clone()),
+        Query(query),
+    )
+    .await
+    .into_response();
+    if response.status().is_success() {
+        // `name` is a UUID or a display name, as `restart_agent` takes it.
+        let agent: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM agents \
+              WHERE (id::text = $1 OR name = $1) AND deleted_at IS NULL \
+              ORDER BY (id::text = $1) DESC LIMIT 1",
+        )
+        .bind(&name)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        if let Some((id, agent_name)) = agent {
+            let entry = crate::activity::Entry {
+                kind: crate::activity::Kind::AgentRestarted,
+                subject_id: &id.to_string(),
+                subject: &agent_name,
+            };
+            crate::activity::record(&state.db, &claims, entry).await;
+        }
+    }
+    response
+}
+
+async fn restart_agent(
     State(state): State<AppState>,
     claims: Claims,
     Path(name): Path<String>,
@@ -1129,6 +1227,11 @@ async fn record_lifecycle_status(state: &AppState, name: &str, status: &str) {
     let Some(agent_id) = resolve_agent_id_by_name(state, name).await else {
         return;
     };
+    record_status_of(state, agent_id, name, status).await;
+}
+
+/// Records `status` on the agent `agent_id` and its deployment rows; `name` is for the logs.
+async fn record_status_of(state: &AppState, agent_id: Uuid, name: &str, status: &str) {
     if let Err(e) = sqlx::query("UPDATE agents SET status = $2, updated_at = now() WHERE id = $1")
         .bind(agent_id)
         .bind(status)

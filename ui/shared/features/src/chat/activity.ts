@@ -30,8 +30,19 @@ const topLevelSteps = (steps: readonly Step[]): Step[] =>
 /** Distinct agents in first-call order (E-A4: a selector, never stored state). */
 const distinctNames = (names: readonly string[]): string[] => [...new Set(names)]
 
+/** A `run_dynamic_workflow` row stands for the agents it ran, not for itself. */
+export const DELEGATE_PARALLEL = 'run_dynamic_workflow'
+
 export const agentsAsked = (state: Pick<TurnState, 'steps'>): string[] =>
-  distinctNames(topLevelSteps(state.steps).map((s) => s.name))
+  distinctNames(
+    state.steps.flatMap((s) =>
+      s.name === DELEGATE_PARALLEL
+        ? s.via
+          ? []
+          : (s.subTasks ?? []).map((t) => t.agent).filter(Boolean)
+        : topLevelSteps([s]).map((x) => x.name),
+    ),
+  )
 
 /**
  * The flows fallback (G-2): `flow_steps` has no `via_agent`, so a top-level call is

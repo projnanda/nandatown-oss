@@ -19,15 +19,19 @@ use serde_json::json;
 use utoipa::ToSchema;
 
 use crate::auth::Claims;
-use crate::auth::rbac::require_superuser;
+use crate::auth::rbac::require_workspace_admin;
+use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
-pub fn router() -> Router<AppState> {
-    // Mutations are superuser-only (platform-wide config), matching settings::router().
+pub fn router(state: &AppState) -> Router<AppState> {
+    // Mutations are workspace-admin only (platform-wide config).
     let write = Router::new()
         .route("/model-registry", axum::routing::put(upsert_mapping))
-        .layer(middleware::from_fn(require_superuser));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_workspace_admin,
+        ));
 
     Router::new()
         .route("/model-registry", get(list_mappings))
@@ -128,6 +132,12 @@ pub(crate) async fn upsert_mapping(
     let model = body.model.trim();
     if model.is_empty() {
         return (StatusCode::BAD_REQUEST, "model is required").into_response();
+    }
+    // An override is honored without any catalog check at routing time, so a model the provider
+    // lists as not serving chat would be sent every request of that tier.
+    let refusals = chat_models::refusals(&state.db, &provider, &[model]).await;
+    if !refusals.is_empty() {
+        return (StatusCode::BAD_REQUEST, refusals.join("; ")).into_response();
     }
 
     let result = sqlx::query_as::<_, ModelMapping>(

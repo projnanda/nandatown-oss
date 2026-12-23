@@ -85,6 +85,24 @@ describe('resolving the URL', () => {
   })
 })
 
+describe('owner names', () => {
+  it.each([
+    ['an admin', true],
+    ['a member', false],
+  ])('reads owner names (GET /api/users) for %s: %s', async (_, orgAdmin) => {
+    configureMocks({ superuser: false, orgAdmin })
+    const reqs = recordRequests()
+    try {
+      renderApp(url(0))
+      await title()
+      await waitFor(() => expect(reqs.urls.some((u) => u.pathname === '/api/users')).toBe(orgAdmin))
+    } finally {
+      reqs.stop()
+      configureMocks({ superuser: null, orgAdmin: false })
+    }
+  })
+})
+
 describe('tabs', () => {
   it('a manager sees all eight tabs', async () => {
     renderApp(url(0))
@@ -164,8 +182,8 @@ describe('overview', () => {
     expect(
       within(summary).getByText(`${running.display_name} handles`, { exact: false }),
     ).toBeInTheDocument()
-    expect(await within(summary).findByText('research-tiers · Attached')).toBeInTheDocument()
-    expect(within(summary).getByText(/^Tiered: gpt-4o \/ /)).toBeInTheDocument()
+    expect(await within(summary).findByText('research-tiers · Own config')).toBeInTheDocument()
+    expect(within(summary).getByText(/^Picked by difficulty: gpt-4o \/ /)).toBeInTheDocument()
     expect(within(summary).getByText('Your key · OPENAI_API_KEY')).toBeInTheDocument()
     await userEvent.click(within(summary).getByRole('button', { name: /All details/ }))
     expect(await screen.findByRole('tab', { name: 'Details', selected: true })).toBeInTheDocument()
@@ -533,6 +551,21 @@ describe('settings', () => {
     expect(value).toHaveValue('')
     expect(await screen.findByText('API_TOKEN')).toBeInTheDocument()
     expect(screen.queryByText('s3cret')).toBeNull()
+  })
+
+  it('adds a second secret right after the first', async () => {
+    renderApp(url(1, 'settings'))
+    const section = await screen.findByRole('region', { name: 'Secrets' })
+    const add = async (n: string, v: string) => {
+      await userEvent.type(within(section).getByRole('textbox', { name: 'Name' }), n)
+      await userEvent.type(within(section).getByLabelText('Value'), v)
+      await userEvent.click(within(section).getByRole('button', { name: 'Add or replace' }))
+    }
+    await add('FIRST_KEY', 'one')
+    expect(await within(section).findByText('FIRST_KEY')).toBeInTheDocument()
+    await add('SECOND_KEY', 'two')
+    expect(await within(section).findByText('SECOND_KEY')).toBeInTheDocument()
+    expect(within(section).getByText('FIRST_KEY')).toBeInTheDocument()
   })
 
   it('a dirty details form asks before a tab change drops it', async () => {

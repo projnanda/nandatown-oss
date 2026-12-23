@@ -28,7 +28,7 @@ import { copy as deployCopy } from '@nasiko/features/deploy/copy'
 import { ErrorState, StateCard } from '@nasiko/features/observability/StateCard'
 import { useFleetHealth } from '@nasiko/features/overview/api'
 import { copy as overviewCopy } from '@nasiko/features/overview/copy'
-import { meQuery } from '@nasiko/data-access/auth'
+import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
 import { DRAFT_PREFIX } from '@nasiko/app-core/draftKeys'
 import { useSiblingState } from '@nasiko/app-core/siblings'
 import { useCatalogAgents, useCatalogTabs, useUsers } from './api'
@@ -73,12 +73,12 @@ export function CatalogPage({
   const me = useQuery(meQuery).data
   const q = useCatalogAgents()
   const pinnedTabs = useCatalogTabs().data
-  const names = useUsers(!!me?.is_superuser).data
+  const names = useUsers(canManageUsers(me)).data
   const inputRef = useRef<HTMLInputElement>(null)
   // Ratings are fetched only while the ?health= filter (the home's rating badges link here) is on (eng review R1).
   const [now] = useState(() => new Date())
   // Members never read the fleet-wide spend series (the home and the hub rate them the same way).
-  const fleet = useFleetHealth(now, !!search.health, !!me?.is_superuser)
+  const fleet = useFleetHealth(now, !!search.health, canManageUsers(me))
   const [remembered, setRemembered] = useState(() => readView(me?.sub))
   const view = search.view ?? remembered
   const pickView = (v: CatalogView) => {
@@ -346,7 +346,10 @@ export function CatalogPage({
           ))}
         </AgentTable>
       ) : (
-        <ul data-tour="agents-grid" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ul
+          data-tour="agents-grid"
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
+        >
           {shown.map((a) => (
             <li key={a.id}>
               <AgentCard {...item(a)} />

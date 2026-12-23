@@ -174,6 +174,8 @@ async fn pair(
     let body = poll.json::<Value>().await.unwrap();
     assert_eq!(body["status"], "confirmed");
     assert_eq!(body["user"]["sub"], user.to_string());
+    // The test server sets no APP_BASE_URL: the phone links to the server it paired with.
+    assert!(body["dashboard_origin"].is_null(), "{body}");
     let device_id: Uuid = body["device_id"].as_str().unwrap().parse().unwrap();
     let token = body["token"].as_str().unwrap().to_owned();
 
@@ -348,6 +350,55 @@ async fn only_a_recent_sign_in_can_pair_a_phone() {
     );
     let ok = with(&fresh, "/api/devices/pair/confirm").await.unwrap();
     assert_eq!(ok.status(), 200, "{}", ok.text().await.unwrap());
+}
+
+/// The device list tells the page, before any code, whether this session may pair a phone now and for
+/// how long: an old session must sign in again first, a fresh one has the rest of its window.
+#[tokio::test]
+#[serial]
+async fn the_device_list_says_up_front_whether_a_sign_in_is_needed_to_pair() {
+    let server =
+        common::TestServer::start_with(|c| c.device_pairing_max_session_age_secs = 60).await;
+    let user = seed_user(&server, "mobile-user-window").await;
+    let list = |token: String| {
+        let request = server
+            .client
+            .get(server.url("/api/devices"))
+            .bearer_auth(token);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    let fresh = common::sign_token(&user.to_string(), "mobile-user-window", false, "member");
+    let pairing = list(fresh).await["pairing"].clone();
+    assert_eq!(pairing["sign_in_required"], false);
+    let left = pairing["expires_in"]
+        .as_u64()
+        .expect("seconds left in the window");
+    assert!((55..=60).contains(&left), "{left}");
+    assert_eq!(pairing["max_age_secs"], 60);
+
+    let server_short =
+        common::TestServer::start_with(|c| c.device_pairing_max_session_age_secs = 1).await;
+    let user_short = seed_user(&server_short, "mobile-user-window-old").await;
+    let old = common::sign_token(
+        &user_short.to_string(),
+        "mobile-user-window-old",
+        false,
+        "member",
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let body = server_short
+        .client
+        .get(server_short.url("/api/devices"))
+        .bearer_auth(old)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(body["pairing"]["sign_in_required"], true);
+    assert!(body["pairing"]["expires_in"].is_null());
 }
 
 /// A signed-in account cannot walk the code space: ten tries a minute, then a 429, and only for that caller.
@@ -1023,6 +1074,585 @@ async fn a_signing_rule_refuses_every_unsigned_decision_until_removed() {
     .await
     .unwrap();
     assert_eq!(shown["signature_required"], false);
+
+    server.cleanup().await;
+}
+
+/// A phone may replace the API key of a provider its person added, and only with a signature from
+/// its own key over this provider and this key. A key the provider refuses is not stored. The web
+/// session has no such path (it edits the provider with PATCH).
+#[tokio::test]
+#[serial]
+async fn a_phone_replaces_a_provider_key_only_signed_and_only_when_it_works() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-key-owner").await;
+    let key = phone_key(41);
+    let (device_id, token) = pair(&server, user, "mobile-key-owner", &key).await;
+    let label = format!("cp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    // A closed local port: the member's public-only client refuses it, so the key never works.
+    let provider: Uuid = sqlx::query_scalar(
+        "INSERT INTO custom_providers (label, display_name, base_url, encrypted_api_key, created_by) \
+         VALUES ($1, 'Bedrock Test', 'http://127.0.0.1:9/v1', 'old-ciphertext', $2) RETURNING id",
+    )
+    .bind(&label)
+    .bind(user)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let url = server.url(&format!("/api/custom-providers/{provider}/key"));
+    let body = |signer: &SigningKey, api_key: &str, signed_key: &str| {
+        let payload = json!({
+            "v": "1",
+            "purpose": "provider.key",
+            "provider_id": provider,
+            "key_hash": nasiko_hitl::attest::key_hash(signed_key),
+            "user_id": user,
+            "device_id": device_id,
+            "signed_at": now_rfc3339(),
+        });
+        let signature = sign_b64(signer, &canonical(&payload));
+        json!({ "api_key": api_key, "payload": payload, "signature": signature })
+    };
+    let stored = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT encrypted_api_key FROM custom_providers WHERE id = $1",
+        )
+        .bind(provider)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+    };
+
+    // Signed by another key, or signed for another key: refused before anything is tried.
+    for b in [
+        body(&phone_key(42), "sk-new", "sk-new"),
+        body(&key, "sk-new", "sk-other"),
+    ] {
+        let res = server
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        assert_eq!(
+            res.json::<Value>().await.unwrap()["error"],
+            "signature_rejected"
+        );
+    }
+
+    // A web session cannot use this path at all.
+    let res = common::as_member(
+        server.client.post(&url),
+        &user.to_string(),
+        "mobile-key-owner",
+    )
+    .json(&body(&key, "sk-new", "sk-new"))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // Correctly signed, but the provider does not answer with it: nothing is stored.
+    let res = server
+        .client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&body(&key, "sk-new", "sk-new"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 422);
+    assert_eq!(res.json::<Value>().await.unwrap()["error"], "key_rejected");
+    assert_eq!(stored().await, "old-ciphertext");
+
+    // Someone else's phone may not touch it.
+    let other = seed_user(&server, "mobile-key-other").await;
+    let other_key = phone_key(43);
+    let (_, other_token) = pair(&server, other, "mobile-key-other", &other_key).await;
+    let res = server
+        .client
+        .post(&url)
+        .bearer_auth(&other_token)
+        .json(&body(&other_key, "sk-new", "sk-new"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(res.status().as_u16(), 403 | 404),
+        "{}",
+        res.status()
+    );
+    assert_eq!(stored().await, "old-ciphertext");
+
+    server.cleanup().await;
+}
+
+/// The path the refusals above guard: a phone sends a key the provider accepts, and the server
+/// tries it, stores it encrypted in place of the old one and syncs the model list, so the
+/// "can't reach" problem clears.
+#[tokio::test]
+#[serial]
+async fn a_working_key_from_a_phone_is_stored_and_the_models_sync() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-key-works").await;
+    // The fake provider runs on loopback, which only a superuser's requests may reach.
+    sqlx::query("UPDATE users SET is_superuser = true WHERE id = $1")
+        .bind(user)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let key = phone_key(44);
+    let (device_id, token) = pair(&server, user, "mobile-key-works", &key).await;
+
+    // A provider that answers only the new key (mockito answers anything else with 501).
+    let mut fake = mockito::Server::new_async().await;
+    let probe = fake
+        .mock("POST", "/v1/chat/completions")
+        .match_header("authorization", "Bearer sk-good")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"choices":[{"message":{"role":"assistant","content":"pong"}}]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let listing = fake
+        .mock("GET", "/v1/models")
+        .match_header("authorization", "Bearer sk-good")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"object":"list","data":[{"id":"gpt-test","object":"model"}]}"#)
+        .expect_at_least(1)
+        .create_async()
+        .await;
+
+    let label = format!("cp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let old = nasiko_secrets::SecretsCrypto::for_platform_settings().encrypt("sk-old");
+    let provider: Uuid = sqlx::query_scalar(
+        "INSERT INTO custom_providers \
+           (label, display_name, base_url, encrypted_api_key, default_model, created_by, \
+            last_sync_status, last_sync_error) \
+         VALUES ($1, 'Works Test', $2, $3, 'gpt-test', $4, 'failed', 'HTTP 401') RETURNING id",
+    )
+    .bind(&label)
+    .bind(format!("{}/v1", fake.url()))
+    .bind(&old)
+    .bind(user)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+
+    let payload = json!({
+        "v": "1",
+        "purpose": "provider.key",
+        "provider_id": provider,
+        "key_hash": nasiko_hitl::attest::key_hash("sk-good"),
+        "user_id": user,
+        "device_id": device_id,
+        "signed_at": now_rfc3339(),
+    });
+    let signature = sign_b64(&key, &canonical(&payload));
+    let res = server
+        .client
+        .post(server.url(&format!("/api/custom-providers/{provider}/key")))
+        .bearer_auth(&token)
+        // Pasted with a stray space: the server trims it, as the signature's digest does.
+        .json(&json!({ "api_key": " sk-good ", "payload": payload, "signature": signature }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.json::<Value>().await.unwrap();
+    assert_eq!(body["data"]["key_replaced"], true, "{body}");
+    assert_eq!(body["data"]["discovered_models"], 1, "{body}");
+    assert!(body["data"].get("sync_error").is_none(), "{body}");
+
+    // Stored encrypted, the new key in place of the old.
+    let (stored, status, error): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT encrypted_api_key, last_sync_status, last_sync_error \
+           FROM custom_providers WHERE id = $1",
+    )
+    .bind(provider)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_ne!(stored, old);
+    assert!(!stored.contains("sk-good"), "the key is stored encrypted");
+    assert_eq!(
+        nasiko_secrets::SecretsCrypto::for_platform_settings()
+            .decrypt(&stored)
+            .unwrap(),
+        "sk-good"
+    );
+    // The sync ran with it and cleared the failure the problem was raised from.
+    assert_eq!(status.as_deref(), Some("ok"));
+    assert_eq!(error, None);
+
+    probe.assert_async().await;
+    listing.assert_async().await;
+    server.cleanup().await;
+}
+
+/// Starts a pairing for `key`; returns its id and code.
+async fn start_pairing(server: &common::TestServer, key: &SigningKey) -> (String, String) {
+    let res = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({ "platform": "android", "name": "Test Pixel", "pubkey_spki": spki_b64(key) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let body = res.json::<Value>().await.unwrap();
+    (
+        body["pairing_id"].as_str().unwrap().to_owned(),
+        body["code"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Moves a pairing's code expiry `secs` into the past, as if the clock had run on.
+async fn expire_pairing(server: &common::TestServer, pairing_id: &str, secs: f64) {
+    sqlx::query(
+        "UPDATE device_pairings SET expires_at = now() - make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(pairing_id.parse::<Uuid>().unwrap())
+    .bind(secs)
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+/// A confirm in the code's last seconds still pairs the phone: its next poll, a moment after the
+/// code ran out, gets the token (NAS-2068). Long after, or never confirmed, the pairing is gone.
+#[tokio::test]
+#[serial]
+async fn a_pairing_confirmed_in_its_last_seconds_still_reaches_the_phone() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-late-confirm").await;
+    let confirm = |code: String| {
+        common::as_member(
+            server.client.post(server.url("/api/devices/pair/confirm")),
+            &user.to_string(),
+            "mobile-late-confirm",
+        )
+        .json(&json!({ "code": code }))
+        .send()
+    };
+    let poll = |pairing_id: &str| {
+        server
+            .client
+            .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+            .send()
+    };
+
+    // Confirmed in time, polled 5 s after the code ran out: the phone is paired.
+    let (late, code) = start_pairing(&server, &phone_key(51)).await;
+    assert_eq!(confirm(code).await.unwrap().status(), 200);
+    expire_pairing(&server, &late, 5.0).await;
+    let res = poll(&late).await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.json::<Value>().await.unwrap();
+    assert_eq!(body["status"], "confirmed", "{body}");
+    assert!(
+        body["token"].as_str().is_some_and(|t| !t.is_empty()),
+        "{body}"
+    );
+    // Still handed out once.
+    assert_eq!(poll(&late).await.unwrap().status(), 404);
+
+    // Confirmed, but collected ten minutes later: gone.
+    let (stale, code) = start_pairing(&server, &phone_key(52)).await;
+    assert_eq!(confirm(code).await.unwrap().status(), 200);
+    expire_pairing(&server, &stale, 600.0).await;
+    assert_eq!(poll(&stale).await.unwrap().status(), 410);
+
+    // Never confirmed: it ends with its code, as before.
+    let (unconfirmed, _) = start_pairing(&server, &phone_key(53)).await;
+    expire_pairing(&server, &unconfirmed, 5.0).await;
+    assert_eq!(poll(&unconfirmed).await.unwrap().status(), 410);
+
+    server.cleanup().await;
+}
+
+/// The waiting phone learns that its code was found: once a signed-in session has looked it up,
+/// the poll says `previewed`, so the phone can tell the person to confirm on the computer.
+#[tokio::test]
+#[serial]
+async fn the_waiting_phone_learns_that_its_code_was_found() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-previewed").await;
+    let (pairing_id, code) = start_pairing(&server, &phone_key(54)).await;
+    let poll = || {
+        server
+            .client
+            .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+            .send()
+    };
+
+    let before = poll().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(before["status"], "pending");
+    assert_eq!(before["previewed"], false, "{before}");
+
+    let preview = common::as_member(
+        server.client.post(server.url("/api/devices/pair/preview")),
+        &user.to_string(),
+        "mobile-previewed",
+    )
+    .json(&json!({ "code": code }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(preview.status(), 200, "{}", preview.text().await.unwrap());
+
+    let after = poll().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(after["status"], "pending");
+    assert_eq!(after["previewed"], true, "{after}");
+
+    server.cleanup().await;
+}
+
+/// Records every push the sweeper hands on, in place of a relay.
+#[derive(Default)]
+struct RecordedPushes(std::sync::Mutex<Vec<nasiko_server::push::PushMessage>>);
+
+#[async_trait::async_trait]
+impl nasiko_server::push::PushSender for RecordedPushes {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    async fn send(
+        &self,
+        _db: &sqlx::PgPool,
+        message: &nasiko_server::push::PushMessage,
+    ) -> Result<(), sqlx::Error> {
+        self.0.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+}
+
+impl RecordedPushes {
+    fn take(&self) -> Vec<nasiko_server::push::PushMessage> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+async fn sweep(server: &common::TestServer, pushes: &RecordedPushes) {
+    nasiko_server::push::sweep(&server.db, pushes, nasiko_config::PushContent::Full)
+        .await
+        .unwrap();
+}
+
+async fn push_address(
+    server: &common::TestServer,
+    device_id: Uuid,
+) -> (Option<String>, Option<String>) {
+    sqlx::query_as("SELECT push_token, push_service FROM user_devices WHERE id = $1")
+        .bind(device_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+/// `PUT /api/devices/push` as the phone, answering the status.
+async fn set_push(server: &common::TestServer, token: &str, body: Value) -> u16 {
+    server
+        .client
+        .put(server.url("/api/devices/push"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Only the phone itself sets its push address, and only to something that looks like one.
+#[tokio::test]
+#[serial]
+async fn a_phone_sets_its_own_push_address_and_removing_it_forgets_it() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-push-1").await;
+    let key = phone_key(41);
+    let (device_id, token) = pair(&server, user, "mobile-push-1", &key).await;
+    // A browser session has no phone to register.
+    let web = common::as_member(
+        server.client.put(server.url("/api/devices/push")),
+        &user.to_string(),
+        "mobile-push-1",
+    )
+    .json(&json!({ "token": "abc123", "service": "apns" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(web.status(), 403);
+
+    // An unknown service, or a token with spaces in it, is refused and nothing is stored.
+    assert_eq!(
+        set_push(
+            &server,
+            &token,
+            json!({ "token": "abc123", "service": "sms" })
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        set_push(
+            &server,
+            &token,
+            json!({ "token": "abc 123", "service": "fcm" })
+        )
+        .await,
+        400
+    );
+    assert_eq!(push_address(&server, device_id).await, (None, None));
+
+    // The phone's own session stores it …
+    assert_eq!(
+        set_push(
+            &server,
+            &token,
+            json!({ "token": "abc123", "service": "apns" })
+        )
+        .await,
+        204
+    );
+    assert_eq!(
+        push_address(&server, device_id).await,
+        (Some("abc123".into()), Some("apns".into()))
+    );
+    // … and clears it with an empty token.
+    assert_eq!(
+        set_push(&server, &token, json!({ "token": null })).await,
+        204
+    );
+    assert_eq!(push_address(&server, device_id).await, (None, None));
+
+    // Removing the phone forgets its address with it.
+    assert_eq!(
+        set_push(
+            &server,
+            &token,
+            json!({ "token": "def456", "service": "fcm" })
+        )
+        .await,
+        204
+    );
+    let revoked = common::as_member(
+        server
+            .client
+            .delete(server.url(&format!("/api/devices/{device_id}"))),
+        &user.to_string(),
+        "mobile-push-1",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(revoked.status(), 204);
+    assert_eq!(push_address(&server, device_id).await, (None, None));
+
+    server.cleanup().await;
+}
+
+/// A new request is announced once to its owner's phone, and taken down once it is answered.
+/// After the phone is removed, nothing more is sent.
+#[tokio::test]
+#[serial]
+async fn the_sweeper_announces_a_request_once_and_takes_it_down_when_answered() {
+    use nasiko_server::push::PushKind;
+
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-push-2").await;
+    let agent_id = seed_agent(&server, user, "deploy-bot").await;
+    let key = phone_key(42);
+    let (device_id, token) = pair(&server, user, "mobile-push-2", &key).await;
+    let registered = server
+        .client
+        .put(server.url("/api/devices/push"))
+        .bearer_auth(&token)
+        .json(&json!({ "token": "phone-token-42", "service": "apns_sandbox" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(registered.status(), 204);
+    let pushes = RecordedPushes::default();
+
+    // Announced once: the agent, what it asks, the badge, the phone.
+    let request_id =
+        seed_pending_tool_approval(&server, agent_id, user, "GITHUB_DELETE_REPO").await;
+    sweep(&server, &pushes).await;
+    let sent = pushes.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let message = &sent[0];
+    assert_eq!(message.kind, PushKind::Request);
+    assert_eq!(message.request_id, request_id);
+    assert_eq!(message.title.as_deref(), Some("deploy-bot"));
+    assert!(
+        message
+            .body
+            .as_deref()
+            .unwrap_or_default()
+            .contains("GITHUB_DELETE_REPO"),
+        "{message:?}"
+    );
+    assert_eq!(message.badge, 1);
+    assert_eq!(message.targets.len(), 1);
+    assert_eq!(message.targets[0].device_id, device_id);
+    assert_eq!(message.targets[0].service, "apns_sandbox");
+    assert_eq!(message.targets[0].token, "phone-token-42");
+    sweep(&server, &pushes).await;
+    assert!(pushes.take().is_empty(), "announced twice");
+
+    // Answered on the web: one silent push takes it down, with the badge back to zero.
+    let resolved = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/hitl/{request_id}/resolve"))),
+        &user.to_string(),
+        "mobile-push-2",
+    )
+    .json(&json!({ "decision": "reject" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resolved.status(), 200);
+    sweep(&server, &pushes).await;
+    let sent = pushes.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].kind, PushKind::Cleared);
+    assert_eq!(sent[0].request_id, request_id);
+    assert!(sent[0].title.is_none() && sent[0].body.is_none());
+    assert_eq!(sent[0].badge, 0);
+    sweep(&server, &pushes).await;
+    assert!(pushes.take().is_empty(), "taken down twice");
+
+    // A removed phone is sent nothing, and the request is not held back for it.
+    let revoked = common::as_member(
+        server
+            .client
+            .delete(server.url(&format!("/api/devices/{device_id}"))),
+        &user.to_string(),
+        "mobile-push-2",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(revoked.status(), 204);
+    let later = seed_pending_tool_approval(&server, agent_id, user, "GITHUB_DELETE_REPO").await;
+    sweep(&server, &pushes).await;
+    assert!(pushes.take().is_empty());
+    let stamped: (bool, bool) = sqlx::query_as(
+        "SELECT pushed_at IS NOT NULL, push_cleared_at IS NOT NULL FROM hitl_requests WHERE id = $1",
+    )
+    .bind(later)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(stamped, (true, true));
 
     server.cleanup().await;
 }

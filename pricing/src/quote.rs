@@ -14,6 +14,10 @@ pub enum PriceSource {
     Exact,
     /// Matched the model family in a synced book, after dropping a minor version.
     Family,
+    /// Matched the model by name in a synced book, but not under the caller's provider
+    /// (or the caller named none), so the rate may be another provider's. Providers
+    /// charge differently for the same model, which is why this is not [`Self::Exact`].
+    ModelOnly,
     /// Matched the offline list-price table.
     Static,
     /// No rate found; inferred from the vendor's cache-pricing convention.
@@ -24,12 +28,13 @@ pub enum PriceSource {
 
 impl PriceSource {
     /// Whether a quote from this layer is a lookup or a guess. Drives
-    /// [`PriceQuote::estimated`], which surfaces report so a dashboard can say
-    /// "$412, of which $38 estimated" instead of presenting a guess as fact.
-    fn is_estimate(self) -> bool {
+    /// [`PriceQuote::estimated`] and [`crate::CostBreakdown::estimated`], which
+    /// surfaces report so a dashboard can say "$412, of which $38 estimated" instead
+    /// of presenting a guess as fact.
+    pub(crate) fn is_estimate(self) -> bool {
         matches!(
             self,
-            Self::Family | Self::Static | Self::Ratio | Self::Default
+            Self::Family | Self::ModelOnly | Self::Static | Self::Ratio | Self::Default
         )
     }
 }
@@ -51,7 +56,18 @@ pub struct PriceQuote {
     pub source: PriceSource,
     /// Where the cache rates came from. Often a different, lower layer: 81% of
     /// rows in the live book carry input and output prices but no cache prices.
+    /// The less certain of the two cache rates' sources; the cache read and cache
+    /// creation fields below say which one it was.
     pub cache_source: PriceSource,
+    /// Where the cache-read rate came from, separately from the creation rate: a
+    /// provider that reports cache hits but not writes has a looked-up read rate and
+    /// an inferred creation rate, and only the former is ever charged.
+    pub cache_read_source: PriceSource,
+    /// Where the cache-creation rate came from. See [`Self::cache_read_source`].
+    pub cache_creation_source: PriceSource,
+    /// Whether any rate in this quote is a guess. Independent of usage: whether a
+    /// priced call is an estimate is [`crate::CostBreakdown::estimated`], which only
+    /// counts the rates the call's tokens actually moved.
     pub estimated: bool,
     /// `estimated` only because the cache rates were inferred: the input and
     /// output rates are exact, so a call that used no cache is still exact.
@@ -81,29 +97,33 @@ pub async fn quote(
     let mut base: Option<(PriceRow, PriceSource, String)> = None;
     let mut read = None;
     let mut creation = None;
-    let mut unqualified = false;
 
     'search: for book in books {
         for probe in lookup_plan(key) {
             let Some(row) = probe.run(*book, key, at).await else {
                 continue;
             };
-            let source = attribute(book.tier(), probe.name_match);
+            let source = attribute(book.tier(), probe.name_match, probe.qualified);
             if base.is_none() {
                 base = Some((row, source, probe.name.clone()));
-                unqualified |= !probe.qualified;
             }
+            // A cached token never costs more than a fresh one, so a read rate above the
+            // matched row's own input rate belongs to another price basis (a same-named
+            // model at another provider). It is skipped, and the search ends at the ratio
+            // estimate if nothing credible turns up.
+            let own_input = base
+                .as_ref()
+                .map_or(row.input_per_1m, |(own, _, _)| own.input_per_1m);
             if read.is_none()
                 && let Some(rate) = row.cache_read_per_1m
+                && rate <= own_input
             {
                 read = Some((rate, source));
-                unqualified |= !probe.qualified;
             }
             if creation.is_none()
                 && let Some(rate) = row.cache_creation_per_1m
             {
                 creation = Some((rate, source));
-                unqualified |= !probe.qualified;
             }
             if base.is_some() && read.is_some() && creation.is_some() {
                 break 'search;
@@ -132,11 +152,12 @@ pub async fn quote(
         cache_creation_1h_per_1m: row.cache_creation_1h_per_1m,
         source,
         cache_source,
-        estimated: unqualified
-            || source.is_estimate()
+        cache_read_source: read_source,
+        cache_creation_source: creation_source,
+        estimated: source.is_estimate()
             || read_source.is_estimate()
             || creation_source.is_estimate(),
-        only_cache_estimated: !(unqualified || source.is_estimate())
+        only_cache_estimated: !source.is_estimate()
             && (read_source.is_estimate() || creation_source.is_estimate()),
         resolved_as,
     }
@@ -215,12 +236,15 @@ fn lookup_plan(key: &ModelKey) -> Vec<Probe> {
 
 /// A rate from an offline book is a fallback however well the name matched —
 /// conflating the two is what would let a compiled-in list price be reported as
-/// a looked-up one.
-fn attribute(tier: BookTier, name_match: NameMatch) -> PriceSource {
-    match (tier, name_match) {
-        (BookTier::Offline, _) => PriceSource::Static,
-        (BookTier::Synced, NameMatch::AsNamed) => PriceSource::Exact,
-        (BookTier::Synced, NameMatch::Family) => PriceSource::Family,
+/// a looked-up one. By the same reasoning a synced row found by model name alone is
+/// not a lookup *of this provider's price*, however well the name matched: it may be
+/// whichever other provider's row for that name came back first.
+fn attribute(tier: BookTier, name_match: NameMatch, qualified: bool) -> PriceSource {
+    match (tier, qualified, name_match) {
+        (BookTier::Offline, _, _) => PriceSource::Static,
+        (BookTier::Synced, false, _) => PriceSource::ModelOnly,
+        (BookTier::Synced, true, NameMatch::AsNamed) => PriceSource::Exact,
+        (BookTier::Synced, true, NameMatch::Family) => PriceSource::Family,
     }
 }
 
@@ -466,5 +490,150 @@ mod tests {
             }
             assert!(q.input_per_1m > 0.0, "{model} had a zero input rate");
         }
+    }
+
+    /// A book that knows the model only by name, under no provider the caller named.
+    struct OtherProviders(PriceRow);
+
+    #[async_trait]
+    impl PriceBook for OtherProviders {
+        async fn exact(&self, _p: &str, _model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+            None
+        }
+        async fn by_model(&self, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+            (model == "zeta-9b").then_some(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_found_only_under_another_provider_is_labelled_model_only() {
+        // Providers charge differently for the same model, so a row matched by name alone
+        // must not read as a lookup of this provider's price.
+        let book = OtherProviders(row(1.0, 2.0, Some(0.1), Some(0.2)));
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(
+            q.input_per_1m, 1.0,
+            "the borrowed row is still the best guess"
+        );
+        assert_eq!(q.source, PriceSource::ModelOnly);
+        assert_eq!(q.cache_read_source, PriceSource::ModelOnly);
+        assert_eq!(q.cache_creation_source, PriceSource::ModelOnly);
+        assert!(q.estimated);
+    }
+
+    /// `acme` prices the model with no cache rate; another provider's row for the same name
+    /// carries `borrowed_read`.
+    struct OwnRowWithoutCacheRate {
+        borrowed_read: f64,
+    }
+
+    #[async_trait]
+    impl PriceBook for OwnRowWithoutCacheRate {
+        async fn exact(&self, p: &str, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+            (p == "acme" && model == "zeta-9b").then(|| row(0.05, 0.25, None, None))
+        }
+        async fn by_model(&self, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+            (model == "zeta-9b").then(|| row(0.15, 0.6, Some(self.borrowed_read), None))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_read_rate_above_the_callers_own_input_rate_is_not_used() {
+        let book = OwnRowWithoutCacheRate {
+            borrowed_read: 0.15,
+        };
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.input_per_1m, 0.05);
+        assert!(
+            q.cache_read_per_1m <= q.input_per_1m,
+            "cached tokens priced at {} against an input rate of {}",
+            q.cache_read_per_1m,
+            q.input_per_1m
+        );
+        assert_eq!(q.cache_read_source, PriceSource::Ratio);
+        assert!(q.estimated);
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_read_rate_within_the_callers_input_rate_is_still_used() {
+        let book = OwnRowWithoutCacheRate {
+            borrowed_read: 0.015,
+        };
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.cache_read_per_1m, 0.015);
+        assert_eq!(q.cache_read_source, PriceSource::ModelOnly);
+    }
+
+    #[tokio::test]
+    async fn a_read_rate_equal_to_the_input_rate_is_a_credible_rate() {
+        // A provider with no cached tier bills a cache hit at the input rate.
+        let book = FakeBook::new(&[("zeta-9b", row(0.15, 0.6, Some(0.15), None))]);
+        let q = quote_for(&[&book], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.cache_read_per_1m, 0.15);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_naming_no_provider_is_model_only() {
+        let book = FakeBook::new(&[("zeta-9b", row(1.0, 2.0, Some(0.1), Some(0.2)))]);
+        let q = quote_for(&[&book], None, "zeta-9b").await;
+        assert_eq!(q.source, PriceSource::ModelOnly);
+        assert!(q.estimated);
+    }
+
+    #[tokio::test]
+    async fn the_callers_own_row_stays_exact_when_another_provider_shares_the_name() {
+        struct TwoProviders;
+        #[async_trait]
+        impl PriceBook for TwoProviders {
+            async fn exact(&self, p: &str, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+                (p == "acme" && model == "zeta-9b").then(|| row(0.05, 0.25, Some(0.01), Some(0.0)))
+            }
+            async fn by_model(&self, model: &str, _at: DateTime<Utc>) -> Option<PriceRow> {
+                (model == "zeta-9b").then(|| row(1.0, 2.0, Some(0.1), Some(0.2)))
+            }
+        }
+        let q = quote_for(&[&TwoProviders], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.input_per_1m, 0.05, "took another provider's rate");
+        assert_eq!(q.source, PriceSource::Exact);
+        assert!(!q.estimated);
+    }
+
+    #[tokio::test]
+    async fn each_cache_rate_reports_its_own_source() {
+        // A provider that publishes cache reads but not writes: the read rate is looked
+        // up and the creation rate inferred. The aggregate names the weaker of the two.
+        let db = FakeBook::new(&[("zeta-9b", row(0.15, 0.60, Some(0.015), None))]);
+        let q = quote_for(&[&db], Some("acme"), "zeta-9b").await;
+        assert_eq!(q.cache_read_source, PriceSource::Exact);
+        assert_eq!(q.cache_creation_source, PriceSource::Ratio);
+        assert_eq!(q.cache_source, PriceSource::Ratio);
+        assert!(
+            q.estimated,
+            "the quote as a whole still holds an inferred rate"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fireworks_resource_name_finds_its_providers_own_row() {
+        // Fireworks serves `accounts/fireworks/models/<name>`; its price book keys `<name>`.
+        let db = FakeBook::new(&[("gpt-oss-120b", row(0.15, 0.60, None, None))]);
+        let q = quote_for(
+            &[&db],
+            Some("fire"),
+            "accounts/fireworks/models/gpt-oss-120b",
+        )
+        .await;
+        assert_eq!(q.input_per_1m, 0.15);
+        assert_eq!(q.output_per_1m, 0.60);
+        assert_eq!(q.source, PriceSource::Exact, "the provider's own row");
+        assert_eq!(q.resolved_as, "gpt-oss-120b");
+    }
+
+    #[tokio::test]
+    async fn another_accounts_model_does_not_borrow_the_public_models_price() {
+        let db = FakeBook::new(&[("llama-v3p1-8b", row(0.20, 0.20, None, None))]);
+        let q = quote_for(&[&db], Some("fire"), "accounts/acme/models/llama-v3p1-8b").await;
+        assert_eq!(q.source, PriceSource::Default);
+        assert_ne!(q.input_per_1m, 0.20);
     }
 }

@@ -525,9 +525,24 @@ where
     }
 }
 
-/// Require a superuser for platform-wide mutations (registering composio connectors).
-pub(crate) fn ensure_admin(claims: &Claims) -> Result<(), ApiError> {
-    if claims.is_superuser {
+/// A caller's connector rights: a superuser acts on anyone's connector; a workspace admin
+/// may also make their own public and edit it once it is.
+pub(crate) async fn share_rights(
+    state: &AppState,
+    claims: &Claims,
+) -> nasiko_mcp_gateway::connectors::ShareRights {
+    nasiko_mcp_gateway::connectors::ShareRights {
+        bypass_ownership: claims.is_superuser,
+        may_publish: crate::auth::rbac::is_workspace_admin(state, claims).await,
+    }
+}
+
+/// Require a workspace admin for platform-wide configuration (Composio connectors).
+pub(crate) async fn ensure_workspace_admin(
+    state: &AppState,
+    claims: &Claims,
+) -> Result<(), ApiError> {
+    if crate::auth::rbac::is_workspace_admin(state, claims).await {
         Ok(())
     } else {
         Err(ApiError(McpError::Forbidden(

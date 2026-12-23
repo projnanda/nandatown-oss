@@ -62,6 +62,15 @@ Templates are pulled from the artifact registry (Nasiko's public registry is con
 - **Dockerfile** — container build instructions
 - **Source code** — A2A protocol handler
 
+### Publishing source
+
+**Secrets.** Publishing refuses a source that contains a recognisable credential (AWS, Google, GitHub,
+OpenAI, Anthropic, Slack, Docker Hub and Hugging Face keys, live payment API keys (`sk_live_`),
+private keys, JWTs) or an environment file with values. The CLI checks before it uploads, and the
+registry checks again on arrival, so a push from any other tool is held to the same rule. A refusal
+names the file, line and kind of credential, never the value. A line that deliberately contains one,
+such as a documented example or a test vector, can say so with the comment `nasiko:allow-secret`.
+
 ### Generate or update the agent card
 
 If you're connected to a cluster, the card is generated using an LLM (reads your source code + description). Otherwise it falls back to interactive prompts.
@@ -165,15 +174,26 @@ The short `owner/name[:tag]` form resolves against whatever `nasiko registry
 connect` points at, the same way `nasiko new` resolves a template. The tag
 defaults to `latest`.
 
-Both packaging formats are accepted: a container image is pulled and deployed
-directly, while a source artifact is downloaded, built server-side, and then
-deployed (the command prints a `build_id` in that case — follow it with
-`nasiko logs <agent>`).
+Both packaging formats are accepted, and both build on the control plane
+before it answers, through the same runtime build as `nasiko deploy` (BuildKit
+on Kubernetes, the Docker daemon locally). A source artifact is built from its
+Dockerfile. A container image is copied: a one-line `FROM <image>@<digest>`
+build pulls exactly the digest the registry served and puts the unchanged
+image in the control plane's own registry, and the agent runs from that copy.
+Either way the command prints a `build_id`; follow the agent with
+`nasiko logs <agent>`.
+
+The copy is what lets a node run the agent: nodes pull with the credential the
+control plane already gives every agent, never with yours. Only the cluster's
+own platform is copied, so an image built only for amd64 fails at import on an
+arm64 cluster rather than later at deploy.
 
 The registry host must be listed in the control plane's
-`REGISTRY_IMPORT_ALLOWED_HOSTS`, otherwise the import is refused. Registries
-that require authentication are not supported yet — the server fetches
-manifests anonymously.
+`REGISTRY_IMPORT_ALLOWED_HOSTS`, otherwise the import is refused. For a
+private artifact, `nasiko import` sends your `nasiko registry login` for that
+registry, and only that one; the control plane uses it for this import's
+fetch and copy and stores it nowhere. Registries are reached over `https`,
+except `localhost` and `127.0.0.1`, which use `http` for local development.
 
 ### Connect an agent that runs elsewhere
 
@@ -327,6 +347,8 @@ its stored image.
 In the web UI a parked agent's page says what parked means and offers Start and Stop beside Try it,
 and the agent's Settings tab has an Always on switch: on sets the policy to `resident`, off to
 `auto`. Where every idle agent is parked whatever its policy, the switch is shown off and disabled.
+The agent detail's `resident_available` says which: it is asked per agent owner, so an edition that
+keeps some owners' agents awake can offer them the switch where others do not get it.
 
 `nasiko ps` reads the agent list, so a parked agent appears in it with state `parked`; only
 `GET /api/containers` lists workloads.
@@ -644,7 +666,7 @@ unknown name, a wrong password, a deactivated account and a locked account all a
 - `nasiko up` / `nasiko down` — Start/stop local cluster
 - `nasiko deploy .` — Build + push + deploy
 - `nasiko push .` — Push image only
-- `nasiko import <ref>` — Deploy from a registry reference (server pulls it)
+- `nasiko import <ref>` — Deploy from a registry reference (the control plane builds or copies it)
 - `nasiko secrets set <key> <value>` — Store secret (vault or `--agent`)
 
 **Operate**

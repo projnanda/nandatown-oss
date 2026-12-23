@@ -10,7 +10,9 @@ import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
+afterEach(() =>
+  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
+)
 
 const T = { timeout: 12000 }
 const f = copy.fields
@@ -25,16 +27,18 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
     await userEvent.click(within(main).getByRole('link', { name: 'Settings' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings'))
     expect(await screen.findByRole('heading', { level: 1, name: 'General' }, T)).toBeInTheDocument()
-    // The models and default provider are the server's, shown read-only, each under its own label: no field to edit.
+    // The models and default provider are the server's, shown read-only in one block, each beside the variable that
+    // sets it: no field to edit.
     await screen.findByText(copy.running.orchestrator_model.label, {}, T)
-    for (const [label, value] of [
-      [copy.running.orchestrator_model.label, 'gpt-4o-mini'],
-      [copy.running.router_model.label, 'gpt-4.1-mini'],
-      [copy.running.default_provider.label, 'openai'],
+    expect(screen.getByRole('region', { name: copy.running.title })).toBeInTheDocument()
+    for (const [label, value, source] of [
+      [copy.running.orchestrator_model.label, 'gpt-4o-mini', 'OPENAI_MODEL'],
+      [copy.running.router_model.label, 'gpt-4.1-mini', 'ROUTER_MODEL'],
+      [copy.running.default_provider.label, 'openai', 'DEFAULT_PROVIDER'],
     ]) {
       const row = within(rowOf(label))
       expect(row.getByText(value)).toBeInTheDocument()
-      expect(row.getByText(copy.running.setByServer)).toBeInTheDocument()
+      expect(row.getByText(source)).toBeInTheDocument()
     }
     expect(screen.queryByRole('textbox', { name: /model/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
@@ -53,6 +57,10 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
       'MCP toolkits',
       'Secrets',
     ])
+    // Grouped by job; OSS has no AI behavior or Security section of its own.
+    expect(
+      [...nav.querySelectorAll('[data-sidebar="group-label"]')].map((l) => l.textContent),
+    ).toEqual(['Workspace', 'Runtime', 'Integrations', 'Yours'])
     expect(within(nav).getByRole('link', { name: 'General' })).toHaveAttribute(
       'aria-current',
       'page',
@@ -88,6 +96,8 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
     expect(put?.body).toEqual({
       registry_url: 'https://registry.example.com',
       catalog_tabs: 'devops, finance',
+      default_embedding_provider: null,
+      default_embedding_model: null,
     })
     bodies.stop()
     // The fresh form shows the saved row, and saves again.
@@ -100,15 +110,15 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
   it('shows the flow limits the server runs, read-only, with nothing to save', async () => {
     renderApp('/settings?section=limits')
     await screen.findByText(copy.running.flow_timeout_secs.label, {}, T)
-    for (const [label, value] of [
-      [copy.running.max_flow_depth.label, '5'],
-      [copy.running.max_flow_fan_out.label, '20'],
-      [copy.running.max_flow_tokens.label, '100,000'],
-      [copy.running.flow_timeout_secs.label, '600'],
+    for (const [label, value, source] of [
+      [copy.running.max_flow_depth.label, '5', 'NASIKO_FLOW_MAX_DEPTH'],
+      [copy.running.max_flow_fan_out.label, '20', 'NASIKO_FLOW_MAX_FAN_OUT'],
+      [copy.running.max_flow_tokens.label, '100,000', 'NASIKO_FLOW_MAX_TOKENS'],
+      [copy.running.flow_timeout_secs.label, '600', 'NASIKO_FLOW_TIMEOUT_SECS'],
     ]) {
       const row = within(rowOf(label))
       expect(row.getByText(value)).toBeInTheDocument()
-      expect(row.getByText(copy.running.setByServer)).toBeInTheDocument()
+      expect(row.getByText(source)).toBeInTheDocument()
     }
     expect(screen.queryByRole('spinbutton')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: copy.save })).not.toBeInTheDocument()
@@ -150,6 +160,16 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
     expect(await screen.findByText(f.registry_url.invalid)).toBeInTheDocument()
   })
 
+  it('shows Save only with an edit waiting, and Discard puts the stored value back', async () => {
+    renderApp('/settings')
+    const tabs = await screen.findByLabelText(f.catalog_tabs.label, {}, T)
+    expect(screen.queryByRole('button', { name: copy.save })).not.toBeInTheDocument()
+    await userEvent.type(tabs, 'devops')
+    await userEvent.click(screen.getByRole('button', { name: copy.discard }))
+    expect(await screen.findByLabelText(f.catalog_tabs.label)).toHaveValue('')
+    expect(screen.queryByRole('button', { name: copy.save })).not.toBeInTheDocument()
+  })
+
   it('asks before leaving with unsaved edits', async () => {
     renderApp('/settings')
     await userEvent.type(await screen.findByLabelText(f.catalog_tabs.label, {}, T), 'devops')
@@ -174,6 +194,48 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
         .getAllByRole('link')
         .map((l) => l.textContent),
     ).toEqual(['Secrets'])
+  })
+
+  it('opens General for an admin who is not the creator, with every workspace section', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings')
+    expect(await screen.findByRole('heading', { level: 1, name: 'General' }, T)).toBeInTheDocument()
+    expect(
+      within(await sectionNav())
+        .getAllByRole('link')
+        .map((l) => l.textContent),
+    ).toEqual([
+      'General',
+      'Flow limits',
+      'Optimization tiers',
+      'Registry',
+      'MCP toolkits',
+      'Secrets',
+    ])
+  })
+
+  it('lets an admin save the registry', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings?section=registry')
+    const url = await screen.findByLabelText(f.registry_url.label, {}, T)
+    await userEvent.type(url, 'registry.example.com')
+    await userEvent.click(screen.getByRole('button', { name: copy.save }))
+    expect(await screen.findByText(copy.saved, {}, T)).toBeInTheDocument()
+  })
+
+  it('opens MCP toolkits for an admin who asks for it by URL', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings?section=mcp')
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'MCP toolkits' }, T),
+    ).toBeInTheDocument()
+  })
+
+  it('opens Optimization tiers for an admin who is not the creator', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    const { router } = renderApp('/settings/optimization-tiers')
+    expect(await sectionNav()).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/settings/optimization-tiers')
   })
 
   it('the account menu’s Settings opens Account settings: Appearance, Password and Keyboard shortcuts', async () => {
