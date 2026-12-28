@@ -14,10 +14,6 @@ The end state is one Rust codebase that runs every mode from a `nandatown` CLI a
 server, with the results shown in the web UI. The Python repository is archived once the
 Rust port reaches parity.
 
-The separate [web-evidence prompt-injection study](NANDA_PROMPT_INJECTION_EVALUATION.md)
-records findings from an unmerged Python PR. Its fixtures and results are not part of this
-port's frozen parity baseline or the hosted platform's current evaluation pipeline.
-
 ## Baseline and freeze
 
 **Parity baseline.** Everything in this port is checked against one fixed Python commit:
