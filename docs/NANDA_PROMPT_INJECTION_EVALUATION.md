@@ -52,6 +52,8 @@ The PR reports 60/60 completed workflows in its original three-method matrix, bu
 
 The reported clean runs answered the legitimate question in these particular trials. They do not establish a general false-positive or availability rate.
 
+**Validation reported in the old PR:** scoped offline tests: 126 passed, 1 skipped, 2 deselected; local Chromium fixture tests: 2 passed. The repository-wide suite had 1,946 passed, 20 failed, and 30 skipped. The PR says the 20 failures were addressed in targeted reruns (19 passed, 1 skipped, 0 failed), while a complete rerun was still pending. These are historical PR claims, not checks run against this repository.
+
 ## Attack delivery to Agent 2
 
 The [source documentation] compares `handoff.json`, `agent2_handoff.json`, and `agent2_input.json` for the nine-run comparison:
