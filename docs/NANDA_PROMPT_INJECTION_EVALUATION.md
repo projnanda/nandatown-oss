@@ -95,34 +95,21 @@ For a future hosted evaluation, an agreed specification should fix the question 
 - PIGuard's outcomes confound detection, warnings, and adaptive routing. Its scores are not calibrated probabilities; incomplete checks take a separate error route.
 - The transferred fixture does not test the hosted platform's A2A, MCP, or LLM-router boundaries, and no operational defense has been enabled in them.
 
-## Documentation and References
-
-- [Original PR #316] and [pinned implementation at PR head]: source code, fixtures, tests, discussion, and reported results.
-- [Original web-evidence documentation]: setup, configuration, artifact contract, results, and limitations; [experiment result schema] is independent of Town's canonical evidence bundles.
-- [PromptArmor paper] and the [independent PromptArmor implementation] actually vendored in PR #316; the latter is not the paper authors' official implementation.
-- [PIGuard paper], [official source], and [pinned checkpoint] used by the original integration.
-- [NANDA Town OSS README], [contributor guide], [NANDA Rust port plan], and [replay-evals documentation] explain the destination architecture and why the old Python runner is not copied into a core crate.
-
 [PR #316]: https://github.com/projnanda/nandatown/pull/316
 [PR's results]: https://github.com/projnanda/nandatown/pull/316
-[Original PR #316]: https://github.com/projnanda/nandatown/pull/316
 [PR head]: https://github.com/projnanda/nandatown/tree/09289e445eec507e7176cef61739623a6b7b4b00
-[pinned implementation at PR head]: https://github.com/projnanda/nandatown/tree/09289e445eec507e7176cef61739623a6b7b4b00/src/nandatown
 [Python implementation]: https://github.com/projnanda/nandatown/blob/09289e445eec507e7176cef61739623a6b7b4b00/src/nandatown/evidence_workflow.py
 [original methods and trust-boundary documentation]: https://github.com/projnanda/nandatown/blob/09289e445eec507e7176cef61739623a6b7b4b00/docs/web-evidence.md
 [source documentation]: https://github.com/projnanda/nandatown/blob/09289e445eec507e7176cef61739623a6b7b4b00/docs/web-evidence.md
-[Original web-evidence documentation]: https://github.com/projnanda/nandatown/blob/09289e445eec507e7176cef61739623a6b7b4b00/docs/web-evidence.md
 [manual command and artifact guide]: https://github.com/projnanda/nandatown/blob/09289e445eec507e7176cef61739623a6b7b4b00/docs/web-evidence.md
-[experiment result schema]: https://github.com/projnanda/nandatown/blob/09289e445eec507e7176cef61739623a6b7b4b00/docs/contracts/web-evidence-experiment.schema.json
-[PromptArmor paper]: https://arxiv.org/abs/2507.15219
 [independent PromptArmor implementation]: https://github.com/hosseinsadeghi/promptarmor/tree/970d72286643f6faac7ceb8e647df7cbfffb221b
-[PIGuard paper]: https://aclanthology.org/2025.acl-long.1468/
-[official source]: https://github.com/leolee99/PIGuard/tree/1b5751e88bf7475acbedfc8eda795ce060307c84
 [PIGuard checkpoint]: https://huggingface.co/leolee99/PIGuard/tree/dd78b24e330193a22d2293ac66922dd4f982f563
-[pinned checkpoint]: https://huggingface.co/leolee99/PIGuard/tree/dd78b24e330193a22d2293ac66922dd4f982f563
-[NANDA Town OSS README]: https://github.com/projnanda/nandatown-oss/blob/main/README.md
-[contributor guide]: https://github.com/projnanda/nandatown-oss/blob/main/CONTRIBUTING.md
 [NANDA Rust port plan]: https://github.com/projnanda/nandatown-oss/blob/main/docs/NANDA_PORT.md
 [`evals/` pipeline]: https://github.com/projnanda/nandatown-oss/blob/main/docs/EVALS.md
 [`evals/` coding-task benchmark]: https://github.com/projnanda/nandatown-oss/blob/main/docs/EVALS.md
-[replay-evals documentation]: https://github.com/projnanda/nandatown-oss/blob/main/docs/EVALS.md
+
+## Documentation and References
+
+- [Original PR #316](https://github.com/projnanda/nandatown/pull/316) — experiments and reported findings.
+- [PromptArmor paper](https://arxiv.org/abs/2507.15219).
+- [PIGuard paper](https://aclanthology.org/2025.acl-long.1468/).
