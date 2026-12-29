@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { managesAllResources, type Me } from '@nasiko/data-access/auth'
 import { ApiError } from '@nasiko/data-access/client'
 import connectHelp from './__fixtures__/nasiko-connect-help.txt?raw'
 import deployHelp from './__fixtures__/nasiko-deploy-help.txt?raw'
@@ -14,7 +15,14 @@ import { dedupeById, hasFreshDeploying } from './api'
 import { copy, errorCopy } from './copy'
 import { firstRunCommands } from './format'
 import { grantsBodySchema, grantWrite, normalizeGrants } from './grants'
-import { isUuid, normalizeDetail, safeHttpsUrl, safeHttpUrl, withFeature } from './normalize'
+import {
+  isUuid,
+  normalizeDetail,
+  safeHttpsUrl,
+  safeHttpUrl,
+  safeImageUrl,
+  withFeature,
+} from './normalize'
 import { actionsFor, displayStatus, isHarness, STATUS } from './status'
 import { GRACE_MS, POLL_MS, WATCH_CAP_MS } from './tuning'
 import type { AgentDetailResponse } from './types'
@@ -111,6 +119,35 @@ describe('normalizeDetail', () => {
       iconUrl: null,
     })
   })
+
+  // Track C: an older server sends neither flag, so managing meant owning and opening meant access.
+  it.each([
+    [{ can_manage: true }, { canChangeCode: true, canInvoke: true }],
+    [{ can_manage: false }, { canChangeCode: false, canInvoke: true }],
+    [
+      { can_manage: true, can_change_code: false, can_invoke: false },
+      { canChangeCode: false, canInvoke: false },
+    ],
+  ])('reads can_change_code and can_invoke from %j', (raw, want) => {
+    expect(normalizeDetail({ id: 'x', ...raw } as unknown as AgentDetailResponse)).toMatchObject(
+      want,
+    )
+  })
+})
+
+describe('managesAllResources', () => {
+  const me = (m: Partial<Me>): Me => ({ sub: 'u', username: 'u', is_superuser: false, ...m })
+  it.each([
+    [undefined, false],
+    [me({ is_superuser: true }), true],
+    // An older server without the field: superuser only, even for an admin.
+    [me({ role: 'admin' }), false],
+    [me({ role: 'admin', manages_all_resources: true }), true],
+    // A shared plane pins it to superusers.
+    [me({ role: 'admin', manages_all_resources: false }), false],
+  ])('%j → %s', (m, want) => {
+    expect(managesAllResources(m)).toBe(want)
+  })
 })
 
 describe('list helpers', () => {
@@ -166,6 +203,19 @@ describe('safeHttpUrl', () => {
     expect(safeHttpsUrl('http://x.dev/i.png')).toBeNull()
     expect(safeHttpsUrl('javascript:alert(1)')).toBeNull()
   })
+
+  it.each([
+    ['https://x.dev/i.png', 'https://x.dev/i.png'],
+    ['data:image/png;base64,iVBORw0KGgo=', 'data:image/png;base64,iVBORw0KGgo='],
+    ['data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='],
+    ['http://x.dev/i.png', null],
+    ['data:text/html;base64,PGgxPg==', null],
+    ['data:image/svg+xml,<svg onload=alert(1)>', null],
+    ['data:image/png;base64,**not base64**', null],
+    ['javascript:alert(1)', null],
+    ['', null],
+    [null, null],
+  ])('logos: %s → %s', (input, out) => expect(safeImageUrl(input)).toBe(out))
 })
 
 describe('truth check (restart/start)', () => {
@@ -272,9 +322,15 @@ describe('error table', () => {
   const err = (status: number, body: unknown = null) =>
     new ApiError(status, body, '/api/x', `HTTP ${status}`)
 
+  it('a refused code change says only the owner can change the code, in every context', () => {
+    const refused = err(403, { error: 'no', code: 'code_change_not_allowed' })
+    for (const ctx of ['manage', 'rollback'] as const)
+      expect(errorCopy(refused, ctx).message).toBe(copy.codeChangeNotAllowed)
+  })
+
   it.each([
     [401, 'read', /session expired/],
-    [403, 'manage', /Only the owner or a superuser/],
+    [403, 'manage', /Only the owner or a workspace admin/],
     [403, 'lifecycle', /role can't deploy/],
     [404, 'read', /not found/i],
     [400, 'rollback', /can't be rolled back to/],

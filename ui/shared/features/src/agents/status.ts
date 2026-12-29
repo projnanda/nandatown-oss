@@ -127,6 +127,11 @@ export function isSessionAgent(a: object): boolean {
   return (a as { workload_kind?: unknown }).workload_kind === 'harness'
 }
 
+/** The same test under the name the coding-session code uses: a user's own harness agent. */
+export function isHarnessAgent(a: { workload_kind?: string | null }): boolean {
+  return isSessionAgent(a)
+}
+
 /**
  * An A2A agent the CLI found running on a user's machine (`nasiko agents discover`; catalog/discovered.rs). Like a
  * harness it runs outside any Nasiko flow, so the MCP gateway has no approval to ask for its tool calls.

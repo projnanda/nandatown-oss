@@ -404,6 +404,36 @@ fn registry_url() -> String {
     crate::config::artifact_registry_url().unwrap_or_else(|| PUBLIC_REGISTRY_URL.to_string())
 }
 
+/// A GET against the registry, carrying the stored credential so private
+/// artifacts are visible to their owners.
+///
+/// Only when a registry is actually connected: the fallback is the public
+/// registry, and a credential meant for the one you configured must not be
+/// sent to a default you never chose.
+fn registry_get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut request = ureq::get(url);
+    let auth =
+        crate::config::artifact_registry_url().and_then(|_| crate::config::registry_auth_header());
+    let signed_in = auth.is_some();
+    if let Some(auth) = auth {
+        request = request.header("Authorization", auth);
+    }
+    request.call().map_err(|e| match e {
+        // Anonymously, a missing artifact answers like a private one, so that
+        // private names cannot be guessed — the message must not claim which.
+        ureq::Error::StatusCode(401) if signed_in => anyhow::anyhow!(
+            "the registry refused the stored login — the token was revoked or expired, or the \
+             account's username changed since it was saved. Sign in again with \
+             `nasiko registry login`."
+        ),
+        ureq::Error::StatusCode(401) => anyhow::anyhow!(
+            "not found, or private — if you have access, sign in with `nasiko registry login`."
+        ),
+        ureq::Error::StatusCode(404) => anyhow::anyhow!("not found in the registry"),
+        other => anyhow::anyhow!("registry unreachable: {other}"),
+    })
+}
+
 fn unwrap_agents(raw: serde_json::Value) -> Result<Vec<AgentRecord>> {
     if let Some(arr) = raw.as_array() {
         Ok(serde_json::from_value(serde_json::Value::Array(
@@ -424,6 +454,24 @@ fn unwrap_agents(raw: serde_json::Value) -> Result<Vec<AgentRecord>> {
 pub fn resolve_chat_target(target: &str) -> Result<String> {
     resolve_chat_target_with_kind(target).map(|(url, _)| url)
 }
+
+/// No catalog agent has this id or name. Its own type, so `nasiko chat hello` can tell "that is not
+/// an agent" (and send the word as a message) from a failure to ask the server at all.
+#[derive(Debug)]
+pub struct AgentNotFound(pub String);
+
+impl std::fmt::Display for AgentNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no agent found with id or name '{}' (see `nasiko ps`; to message the orchestrator \
+             instead: nasiko chat orchestrator \"<message>\")",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AgentNotFound {}
 
 /// Like [`resolve_chat_target`], but also returns the resolved agent's
 /// `workload_kind` (e.g. `acp_coding_agent`) so `chat` can label it and the
@@ -449,13 +497,7 @@ pub fn resolve_chat_target_with_kind(target: &str) -> Result<(String, Option<Str
     let agent = agents
         .iter()
         .find(|a| a.id == target || a.name == target)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no agent found with id or name '{target}' (see `nasiko ps`; \
-                 to message the orchestrator instead: nasiko chat \"{target}\" — \
-                 any argument with spaces goes to the orchestrator)"
-            )
-        })?;
+        .ok_or_else(|| anyhow::Error::new(AgentNotFound(target.to_string())))?;
 
     let base = client.base_url().trim_end_matches('/');
     // Append only a real transport path (e.g. `/a2a/jsonrpc` for an HTTP agent).
@@ -782,9 +824,7 @@ pub fn cmd_search(
         url.push_str(&format!("&owner={}", urlencode(o)));
     }
 
-    let mut resp = ureq::get(&url)
-        .call()
-        .map_err(|e| anyhow::anyhow!("registry unreachable: {}", e))?;
+    let mut resp = registry_get(&url)?;
     let raw: serde_json::Value = resp.body_mut().read_json()?;
     let items = raw
         .get("data")
@@ -874,9 +914,7 @@ pub fn cmd_info(name: &str, owner: &str, version: Option<&str>) -> Result<()> {
         None => format!("{}/v1/artifacts/{}/{}", base, owner, name),
     };
 
-    let mut resp = ureq::get(&url)
-        .call()
-        .map_err(|e| anyhow::anyhow!("registry unreachable: {}", e))?;
+    let mut resp = registry_get(&url)?;
     let raw: serde_json::Value = resp.body_mut().read_json()?;
     let a = raw.get("data").cloned().unwrap_or(raw);
 
@@ -927,9 +965,7 @@ pub fn cmd_frameworks() -> Result<()> {
     let base = registry_url();
     let url = format!("{}/v1/meta/frameworks", base);
 
-    let mut resp = ureq::get(&url)
-        .call()
-        .map_err(|e| anyhow::anyhow!("registry unreachable: {}", e))?;
+    let mut resp = registry_get(&url)?;
     let raw: serde_json::Value = resp.body_mut().read_json()?;
     let frameworks = raw
         .get("data")
@@ -1141,6 +1177,20 @@ pub fn rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_agent_is_told_apart_from_other_failures() {
+        let unknown = anyhow::Error::new(AgentNotFound("hello".to_string()));
+        assert!(unknown.is::<AgentNotFound>());
+        assert!(
+            unknown
+                .to_string()
+                .contains("no agent found with id or name 'hello'")
+        );
+        // The hint must not repeat the command that just failed.
+        assert!(!unknown.to_string().contains("nasiko chat \"hello\""));
+        assert!(!anyhow::anyhow!("connection refused").is::<AgentNotFound>());
+    }
 
     fn now() -> DateTime<Utc> {
         "2026-10-22T12:00:00Z".parse().unwrap()

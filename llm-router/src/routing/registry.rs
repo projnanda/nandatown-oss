@@ -11,17 +11,23 @@
 //!    synced from the provider's `GET /models` by [`super::catalog`]) ranked by price
 //!    (`model_pricing`) as the strength signal: Tier 1 = priciest, Tier 3 = cheapest,
 //!    Tier 2 = the median. Only models with a pricing row participate — without a
-//!    price there is no strength signal and no way to meter cost.
+//!    price there is no strength signal and no way to meter cost. On a gated provider a
+//!    model must also pass the [price gate](super::price_gate): a tier is never a model the
+//!    gateway would then refuse.
 //!
 //! There is deliberately **no hardcoded model list**: a catalog miss (no rows, DB
 //! error, unpriced models) returns `None`, which makes the router fall through to the
 //! request's own model. Routing to a model the provider doesn't serve would be
 //! strictly worse than not routing at all.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::PgPool;
 
 use super::classifier::Tier;
+use super::price_gate::PriceGate;
 
 impl Tier {
     /// The `model_registry.tier` SMALLINT value (1 = strongest … 3 = smallest).
@@ -48,14 +54,26 @@ impl Tier {
 #[async_trait]
 pub trait TierRegistry: Send + Sync {
     /// The model id for `(provider, tier)`, or `None` if no mapping can be derived
-    /// (caller falls through to the configured/default model).
-    async fn model_for(&self, provider: &str, tier: Tier) -> Option<String>;
+    /// (caller falls through to the configured/default model). With `needs_tools`, a
+    /// catalog-derived pick skips models the provider lists as unable to call tools.
+    async fn model_for(&self, provider: &str, tier: Tier, needs_tools: bool) -> Option<String>;
+}
+
+/// The tokens of a lowercased model name, split on `/ - _ . :` and whitespace.
+fn name_tokens(lowercased: &str) -> impl Iterator<Item = &str> {
+    lowercased.split(|c: char| matches!(c, '/' | '-' | '_' | '.' | ':') || c.is_whitespace())
 }
 
 /// Model names that are never chat-completion models — excluded from tier candidacy.
-/// Provider catalogs mix modalities (embeddings, images, audio); without this filter a
-/// cheap embedding model would win Tier 3 and break every classified chat request.
+/// Provider catalogs mix modalities (embeddings, images, video, audio); without this filter a
+/// cheap embedding model would win Tier 3 and break every classified chat request. This is the
+/// backstop for a listing that states no model kind: the provider's own `supports_chat` flag
+/// decides first.
 fn is_chat_model(model: &str) -> bool {
+    /// Image and video generators, matched as whole name tokens like [`is_voice_model`]: a
+    /// substring `video` or `flux` would also catch chat models that merely read video or
+    /// carry the letters inside another word.
+    const NON_CHAT_TOKENS: &[&str] = &["video", "flux", "diffusion"];
     const NON_CHAT: &[&str] = &[
         "embed",
         "whisper",
@@ -72,6 +90,39 @@ fn is_chat_model(model: &str) -> bool {
     ];
     let m = model.to_ascii_lowercase();
     !NON_CHAT.iter().any(|s| m.contains(s))
+        && !name_tokens(&m).any(|token| NON_CHAT_TOKENS.contains(&token))
+}
+
+/// Whether `model` is a dedicated voice model (speech-to-text or text-to-speech), so the
+/// catalog can mark it for the user. Display only: tier eligibility is decided by the
+/// provider's own `supports_chat` flag and [`is_chat_model`], never by this.
+///
+/// Matches whole name tokens (split on `/ - _ . :` and whitespace), not substrings, so `tts`
+/// never fires inside another word. A model published under a vendor that makes only voice
+/// models (`deepgram/nova-3-en`, `rime-labs/rime-mist-v3`) is also a voice model, since its
+/// own name need not say so and a token like `nova` or `mist` would catch chat models too.
+/// Chat models that merely take audio input (`gpt-4o-audio-preview`) and chat models in voice
+/// families (`voxtral-small`) are deliberately not voice models.
+pub fn is_voice_model(model: &str) -> bool {
+    /// Vendors whose whole catalog is voice models.
+    const VOICE_VENDORS: &[&str] = &["deepgram/", "rime-labs/", "cartesia/", "elevenlabs/"];
+    const VOICE_TOKENS: &[&str] = &[
+        "whisper",
+        "tts",
+        "stt",
+        "asr",
+        "transcribe",
+        "transcription",
+        "speech",
+        "kokoro",
+        "orpheus",
+        "parakeet",
+        "sonic",
+        "arcana",
+    ];
+    let m = model.to_ascii_lowercase();
+    VOICE_VENDORS.iter().any(|vendor| m.starts_with(vendor))
+        || name_tokens(&m).any(|token| VOICE_TOKENS.contains(&token))
 }
 
 /// Pick tier models from a price-ranked catalog (sorted by price DESC).
@@ -102,15 +153,31 @@ fn tiers_from_priced_catalog(mut priced: Vec<(String, f64)>) -> Option<(String, 
     }
 }
 
+/// `priced` narrowed to the models the price gate lets `provider` offer. Membership only: the
+/// price that ranks a tier is still the catalog's.
+async fn narrow_priced(
+    gate: &PriceGate,
+    provider: &str,
+    priced: Vec<(String, f64)>,
+) -> Vec<(String, f64)> {
+    let models = priced.iter().map(|(model, _)| model.clone()).collect();
+    let offered: HashSet<String> = gate.narrow(provider, models).await.into_iter().collect();
+    priced
+        .into_iter()
+        .filter(|(model, _)| offered.contains(model))
+        .collect()
+}
+
 /// Postgres-backed registry: operator `model_registry` overrides first, then the
 /// price-ranked live catalog.
 pub struct PgTierRegistry {
     db: PgPool,
+    gate: Arc<PriceGate>,
 }
 
 impl PgTierRegistry {
-    pub fn new(db: PgPool) -> Self {
-        Self { db }
+    pub fn new(db: PgPool, gate: Arc<PriceGate>) -> Self {
+        Self { db, gate }
     }
 
     /// Operator override for `(provider, tier)`, if any.
@@ -134,8 +201,16 @@ impl PgTierRegistry {
 
     /// The catalog-derived tier mapping for `provider`: live `provider_models` joined
     /// to their current prices (model-name match, mirroring `DbPricing` semantics),
-    /// price-ranked and reduced to three tiers.
-    async fn catalog_derived(&self, provider: &str, tier: Tier) -> Option<String> {
+    /// price-ranked and reduced to three tiers. Models the listing says serve no chat
+    /// (embedding, image, audio) are never candidates; with `needs_tools`, nor are those it
+    /// says cannot call tools. A model the listing said nothing about stays, as most
+    /// providers publish no capabilities.
+    async fn catalog_derived(
+        &self,
+        provider: &str,
+        tier: Tier,
+        needs_tools: bool,
+    ) -> Option<String> {
         let rows: Vec<(String, f64)> = sqlx::query_as(
             r#"SELECT pm.model,
                       (mp.input_price_per_1m + mp.output_price_per_1m)::float8 AS price
@@ -149,9 +224,12 @@ impl PgTierRegistry {
                    ORDER BY mp.effective_from DESC
                    LIMIT 1
                ) mp ON true
-               WHERE pm.provider = $1"#,
+               WHERE pm.provider = $1
+                 AND pm.supports_chat IS NOT FALSE
+                 AND (NOT $2 OR pm.supports_tools IS NOT FALSE)"#,
         )
         .bind(provider)
+        .bind(needs_tools)
         .fetch_all(&self.db)
         .await
         .map_err(|e| {
@@ -163,6 +241,7 @@ impl PgTierRegistry {
             e
         })
         .ok()?;
+        let rows = narrow_priced(&self.gate, provider, rows).await;
         let (t1, t2, t3) = tiers_from_priced_catalog(rows)?;
         let model = match tier {
             Tier::Tier1 => t1,
@@ -172,6 +251,7 @@ impl PgTierRegistry {
         tracing::info!(
             target: "nasiko::llm_router::registry",
             provider = %provider, tier = ?tier, tier_level = tier.as_level(), model = %model,
+            needs_tools,
             "tier registry lookup — derived from live provider catalog (price-ranked)"
         );
         Some(model)
@@ -180,7 +260,7 @@ impl PgTierRegistry {
 
 #[async_trait]
 impl TierRegistry for PgTierRegistry {
-    async fn model_for(&self, provider: &str, tier: Tier) -> Option<String> {
+    async fn model_for(&self, provider: &str, tier: Tier, needs_tools: bool) -> Option<String> {
         let key = provider.trim().to_ascii_lowercase();
         if let Some(model) = self.operator_override(&key, tier).await {
             tracing::info!(
@@ -190,7 +270,7 @@ impl TierRegistry for PgTierRegistry {
             );
             return Some(model);
         }
-        self.catalog_derived(&key, tier).await
+        self.catalog_derived(&key, tier, needs_tools).await
     }
 }
 
@@ -204,7 +284,12 @@ pub(crate) mod test_support {
 
     #[async_trait]
     impl TierRegistry for StubRegistry {
-        async fn model_for(&self, provider: &str, tier: Tier) -> Option<String> {
+        async fn model_for(
+            &self,
+            provider: &str,
+            tier: Tier,
+            _needs_tools: bool,
+        ) -> Option<String> {
             match provider.trim().to_ascii_lowercase().as_str() {
                 "anthropic" => Some(
                     match tier {
@@ -232,6 +317,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::StubRegistry;
     use super::*;
+    use crate::routing::price_gate::{GateMode, StaticAdmission};
 
     #[test]
     fn tier_levels_are_stable() {
@@ -290,6 +376,52 @@ mod tests {
     }
 
     #[test]
+    fn voice_models_are_detected_by_whole_token() {
+        for id in [
+            "voxtral-mini-tts-3-0",
+            "voxtral-mini-transcribe-3-0",
+            "whisper-v3",
+            "Whisper-V3",
+            "fireworks-asr-large",
+            "speech-02-hd",
+            "minimax-speech-2.8-turbo",
+            "cartesia/sonic",
+            "canopylabs/orpheus-3b-0.1-ft",
+            "kokoro",
+            // Voice-only vendors, whose model names say nothing about voice.
+            "deepgram/aura-2",
+            "deepgram/flux",
+            "deepgram/nova-3-en",
+            "deepgram/nova-3-multi",
+            "rime-labs/rime-mist-v2",
+            "rime-labs/rime-mist-v3-omni",
+            "Deepgram/Nova-3-EN",
+        ] {
+            assert!(is_voice_model(id), "{id} should be a voice model");
+        }
+    }
+
+    #[test]
+    fn chat_and_other_models_are_not_voice_models() {
+        for id in [
+            "gpt-4o",
+            "gpt-4o-audio-preview",
+            "voxtral-small-latest",
+            "mistral-small-latest",
+            "qwen/qwen3-omni-30b-a3b-thinking",
+            "text-embedding-3-small",
+            "amazon.nova-pro",
+            "outstanding-model",
+            // Same words as voice models, but not a voice vendor's models.
+            "black-forest-labs/FLUX.2-pro",
+            "mistralai/mist-chat",
+            "someone/deepgram-clone",
+        ] {
+            assert!(!is_voice_model(id), "{id} should not be a voice model");
+        }
+    }
+
+    #[test]
     fn a_video_model_never_wins_a_tier() {
         assert!(!is_chat_model("sora-2"));
         assert!(!is_chat_model("Sora-2-Pro"));
@@ -303,6 +435,29 @@ mod tests {
         assert_eq!(t3, "gpt-4o-mini");
     }
 
+    /// A listing that states no model kind leaves the name as the only signal, so image and
+    /// video generators are caught by whole name tokens; chat models that share letters with
+    /// those words are not.
+    #[test]
+    fn image_and_video_generators_are_caught_by_name_token() {
+        for id in [
+            "black-forest-labs/FLUX.1-schnell",
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            "minimax/video-01",
+            "Wan-AI/Wan2.2-T2V-A14B-video",
+        ] {
+            assert!(!is_chat_model(id), "{id} should not be a chat model");
+        }
+        for id in [
+            "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            "openai/gpt-oss-120b",
+            "deepseek-ai/DeepSeek-V3",
+            "mistral-small-latest",
+        ] {
+            assert!(is_chat_model(id), "{id} should be a chat model");
+        }
+    }
+
     #[test]
     fn empty_or_all_non_chat_catalog_yields_no_tiers() {
         assert!(tiers_from_priced_catalog(vec![]).is_none());
@@ -311,13 +466,57 @@ mod tests {
         );
     }
 
+    fn gate_admitting(models: &[&str], mode: GateMode) -> PriceGate {
+        PriceGate::new(Arc::new(StaticAdmission::admitting(models)), mode)
+    }
+
+    fn catalog() -> Vec<(String, f64)> {
+        vec![
+            ("verified-cheap".to_string(), 0.5),
+            ("unverified-dear".to_string(), 9.0),
+            ("verified-mid".to_string(), 2.0),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_tier_is_never_a_model_the_gate_would_refuse() {
+        let gate = gate_admitting(&["verified-cheap", "verified-mid"], GateMode::Enforce);
+
+        let narrowed = narrow_priced(&gate, "together-demo", catalog()).await;
+
+        let (t1, _, t3) = tiers_from_priced_catalog(narrowed).unwrap();
+        assert_eq!(t1, "verified-mid", "the dearest model is not verified");
+        assert_eq!(t3, "verified-cheap");
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_does_not_enforce_leaves_the_catalog_whole() {
+        for mode in [GateMode::Warn, GateMode::Off] {
+            let gate = gate_admitting(&["verified-cheap"], mode);
+            assert_eq!(
+                narrow_priced(&gate, "p", catalog()).await,
+                catalog(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_catalog_with_nothing_verified_yields_no_tiers() {
+        let gate = gate_admitting(&[], GateMode::Enforce);
+        let narrowed = narrow_priced(&gate, "p", catalog()).await;
+        assert!(tiers_from_priced_catalog(narrowed).is_none());
+    }
+
     #[tokio::test]
     async fn stub_registry_serves_fixed_models() {
         let r = StubRegistry;
         assert_eq!(
-            r.model_for("anthropic", Tier::Tier1).await.as_deref(),
+            r.model_for("anthropic", Tier::Tier1, false)
+                .await
+                .as_deref(),
             Some("claude-opus-4-8")
         );
-        assert_eq!(r.model_for("gemini", Tier::Tier1).await, None);
+        assert_eq!(r.model_for("gemini", Tier::Tier1, false).await, None);
     }
 }

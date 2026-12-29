@@ -46,6 +46,24 @@
    Values: docs/lab-vs-react-migration-review.md §6.4. */
 @custom-variant dark (&:is(.dark *));
 
+/* Text that works: a `--foreground` band sweeps across muted text (`--animate-shimmer`, below). Used by a running coding
+   turn's live line and a running `TraceLine`'s title; plain muted text under reduced motion. */
+@utility shimmer {
+  animation: var(--animate-shimmer);
+  background-image: linear-gradient(
+    to right,
+    var(--muted-foreground) 40%,
+    var(--foreground) 50%,
+    var(--muted-foreground) 60%
+  );
+  background-size: 300% 100%;
+  background-clip: text;
+  color: transparent;
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
 :root {
   --radius: 0.5rem;
   --success: #1d7d3e;
@@ -553,6 +571,19 @@
       opacity: 0;
       translate: 0 0.4em;
       filter: blur(8px);
+    }
+  }
+  /* A running coding turn's activity row: a lighter band sweeps across the label's text, left to right. The label
+     draws its text through a three-wide gradient (`--muted-foreground`, a `--foreground` band in the middle, as
+     `bg-clip-text`); at rest (position 0, also under reduced motion) the band sits off the right edge, so the text is
+     plain. After T3 Code's live activity shine (MIT, Copyright (c) 2026 T3 Tools Inc.), rebuilt as a gradient sweep. */
+  --animate-shimmer: shimmer 2.2s linear infinite;
+  @keyframes shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0% 0;
     }
   }
 }

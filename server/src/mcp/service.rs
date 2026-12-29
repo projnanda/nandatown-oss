@@ -102,65 +102,81 @@ pub mod connectors {
     use super::*;
     use nasiko_mcp_gateway::connectors;
     pub use nasiko_mcp_gateway::connectors::{
-        NewConnectorInput, ShareTarget, UpdateConnectorInput,
+        NewConnectorInput, PrivateNetworkAccess, ShareRights, ShareTarget, UpdateConnectorInput,
     };
 
     pub async fn list(s: &AppState, user: Uuid) -> R<Value> {
         connectors::list_connectors_view(&s.mcp, user).await
     }
-    pub async fn get(s: &AppState, user: Uuid, id: Uuid) -> R<Value> {
-        connectors::get_connector_view(&s.mcp, user, id).await
+    pub async fn list_managed(s: &AppState, caller: Uuid, rights: ShareRights) -> R<Value> {
+        connectors::list_managed_connectors_view(&s.mcp, caller, rights).await
     }
-    pub async fn create(s: &AppState, owner: Uuid, input: NewConnectorInput) -> R<Value> {
-        let c = connectors::register_connector(&s.mcp, owner, input).await?;
+    pub async fn get(s: &AppState, user: Uuid, rights: ShareRights, id: Uuid) -> R<Value> {
+        connectors::get_connector_view(&s.mcp, user, rights, id).await
+    }
+    pub async fn create(
+        s: &AppState,
+        owner: Uuid,
+        access: PrivateNetworkAccess,
+        input: NewConnectorInput,
+    ) -> R<Value> {
+        let c = connectors::register_connector(&s.mcp, owner, input, access).await?;
         Ok(connectors::connector_dto(&c))
     }
     pub async fn update(
         s: &AppState,
         caller: Uuid,
-        is_admin: bool,
+        rights: ShareRights,
         id: Uuid,
         input: UpdateConnectorInput,
+        access: PrivateNetworkAccess,
     ) -> R<Value> {
-        let c = connectors::update_connector(&s.mcp, caller, is_admin, id, input).await?;
+        let c = connectors::update_connector(&s.mcp, caller, rights, id, input, access).await?;
         Ok(connectors::connector_dto(&c))
     }
-    pub async fn probe(s: &AppState, url: &str) -> R<Value> {
-        connectors::probe_connector_view(&s.mcp, url).await
+    pub async fn probe(s: &AppState, url: &str, access: PrivateNetworkAccess) -> R<Value> {
+        connectors::probe_connector_view(&s.mcp, url, access).await
     }
-    pub async fn delete(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<()> {
-        let connector = connectors::authorize_delete(&s.mcp, caller, is_admin, id).await?;
+    /// Deletes the connector and returns its owner.
+    pub async fn delete(
+        s: &AppState,
+        caller: Uuid,
+        rights: ShareRights,
+        id: Uuid,
+    ) -> R<Option<Uuid>> {
+        let connector = connectors::authorize_delete(&s.mcp, caller, rights, id).await?;
         if connector.source_kind == nasiko_mcp_gateway::repo::SourceKind::UploadedBuild {
             crate::mcp::build::destroy_uploaded_connector_container(&s.runtime, id).await;
         }
-        connectors::delete_connector(&s.mcp, &connector).await
+        connectors::delete_connector(&s.mcp, &connector).await?;
+        Ok(connector.owner_id)
     }
     pub async fn share(
         s: &AppState,
         caller: Uuid,
-        is_admin: bool,
+        rights: ShareRights,
         id: Uuid,
         target: ShareTarget,
     ) -> R<Value> {
-        connectors::share_connector(&s.mcp, caller, is_admin, id, target).await
+        connectors::share_connector(&s.mcp, caller, rights, id, target).await
     }
     pub async fn revoke(
         s: &AppState,
         caller: Uuid,
-        is_admin: bool,
+        rights: ShareRights,
         id: Uuid,
         target: ShareTarget,
     ) -> R<()> {
-        connectors::revoke_share(&s.mcp, caller, is_admin, id, target).await
+        connectors::revoke_share(&s.mcp, caller, rights, id, target).await
     }
     pub async fn list_shares(
         s: &AppState,
         caller: Uuid,
-        is_admin: bool,
+        rights: ShareRights,
         shows_emails: bool,
         id: Uuid,
     ) -> R<Value> {
-        connectors::list_shares_view(&s.mcp, caller, is_admin, shows_emails, id).await
+        connectors::list_shares_view(&s.mcp, caller, rights, shows_emails, id).await
     }
     pub async fn search_share_targets(
         s: &AppState,
@@ -203,8 +219,13 @@ pub mod connectors {
         }
         Ok(json!({ "user_id": user_id, "username": username }))
     }
-    pub async fn list_consumers(s: &AppState, caller: Uuid, is_admin: bool, id: Uuid) -> R<Value> {
-        connectors::list_consumers_view(&s.mcp, caller, is_admin, id).await
+    pub async fn list_consumers(
+        s: &AppState,
+        caller: Uuid,
+        rights: ShareRights,
+        id: Uuid,
+    ) -> R<Value> {
+        connectors::list_consumers_view(&s.mcp, caller, rights, id).await
     }
     /// Share a connector directly with a specific agent (grant_type="agent"),
     /// bypassing `ShareTarget` the same way EE's team/department grants do —
@@ -212,21 +233,21 @@ pub mod connectors {
     pub async fn grant_agent(
         s: &AppState,
         caller: Uuid,
-        is_admin: bool,
+        rights: ShareRights,
         id: Uuid,
         agent_id: Uuid,
     ) -> R<Value> {
-        connectors::create_share_grant(&s.mcp, caller, is_admin, id, "agent", &agent_id.to_string())
+        connectors::create_share_grant(&s.mcp, caller, rights, id, "agent", &agent_id.to_string())
             .await
     }
     pub async fn revoke_agent(
         s: &AppState,
         caller: Uuid,
-        is_admin: bool,
+        rights: ShareRights,
         id: Uuid,
         agent_id: Uuid,
     ) -> R<()> {
-        connectors::revoke_share_grant(&s.mcp, caller, is_admin, id, "agent", &agent_id.to_string())
+        connectors::revoke_share_grant(&s.mcp, caller, rights, id, "agent", &agent_id.to_string())
             .await
     }
     pub async fn pin(s: &AppState, user: Uuid, id: Uuid) -> R<()> {

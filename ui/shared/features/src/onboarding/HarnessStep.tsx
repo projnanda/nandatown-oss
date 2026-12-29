@@ -1,15 +1,18 @@
 /**
- * The guide's last step (user request 2026-11-05, in place of Spend less and Ready): the CLI commands that bring a
- * developer's coding harnesses into Coding harnesses: install, then connect to this server (user review 2026-11-05: the
- * rest dropped). The installer is the CLI guide's own. The connect names this page's own origin, since a fresh CLI
- * otherwise signs in to the control plane built into its release (NAS-1464). It is the last command (user request
- * 2026-11-15): `nasiko connect` signs in itself, through SSO where the server has it, and then asks which coding agents
- * to connect, offering to move any connected to another server.
+ * The guide's last step (user request 2026-11-05, in place of Spend less and Ready). While Code lists a harness, it
+ * leads with running one in Nasiko (user 2026-12-07: nothing to install, no trip between the CLI and this app): a tile
+ * per harness to its launcher, and the local route folded under it. Otherwise it is the CLI commands that bring a
+ * developer's coding harnesses into Coding harnesses: install, then connect to this server (user review 2026-11-05:
+ * the rest dropped). The installer is the CLI guide's own. The connect names this page's own origin, since a fresh
+ * CLI otherwise signs in to the control plane built into its release (NAS-1464). It is the last command (user request
+ * 2026-11-15): `nasiko connect` signs in itself, through SSO where the server has it, and then asks which coding
+ * agents to connect, offering to move any connected to another server.
  */
 import { Bot, MessageSquare, SquareTerminal } from 'lucide-react'
 import { Button } from '@nasiko/ui/primitives/button'
+import { useCodeHarnesses } from '@nasiko/features/code/nav'
 import { copy as guideCopy } from './copy'
-import { HarnessSetupSteps } from './HarnessSetup'
+import { HarnessSetupSteps, LocalSetup, RunInNasiko } from './HarnessSetup'
 import { StepHeading } from './parts'
 
 const copy = guideCopy.harness
@@ -23,14 +26,31 @@ const CHOICES = [
 
 export function HarnessStep({
   onOpen,
+  onStart,
 }: {
   /** Out of the guide to one of these pages. */
   onOpen: (to: '/harnesses' | '/agents' | '/chat') => void
+  /** Out of the guide to Code's launcher on this harness. */
+  onStart: (harnessId: string) => void
 }) {
+  const harnesses = useCodeHarnesses()
   return (
     <div className="flex flex-col gap-6">
-      <StepHeading title={copy.title} intro={copy.intro} />
-      <HarnessSetupSteps />
+      {harnesses ? (
+        <>
+          <div className="flex flex-col gap-4">
+            <StepHeading title={copy.run.title} intro={copy.run.intro} />
+            <RunInNasiko harnesses={harnesses} layout="tiles" onStart={onStart} />
+            <p className="text-sm text-muted-foreground">{copy.run.repo}</p>
+          </div>
+          <LocalSetup />
+        </>
+      ) : (
+        <>
+          <StepHeading title={copy.title} intro={copy.intro} />
+          <HarnessSetupSteps />
+        </>
+      )}
       <section className="flex flex-col gap-3">
         <h3 className="text-sm font-medium">{copy.next}</h3>
         <div className="grid grid-cols-[repeat(auto-fit,minmax(13rem,1fr))] gap-3">

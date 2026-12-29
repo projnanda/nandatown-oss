@@ -31,6 +31,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::activity;
 use crate::auth::Claims;
 use crate::catalog::routes::listing_scope;
 use crate::state::AppState;
@@ -112,12 +113,19 @@ async fn apply_patch(
     let me = scope.me;
     let now = Utc::now();
     // Problems are "now" whatever the range: any range finds the same ones.
-    let estate = estate_for(state, &scope, Range::Days30, now).await?;
-    let mut problem = estate
+    let mut estate = estate_for(state, &scope, Range::Days30, now).await?;
+    let at = estate
         .problems
-        .into_iter()
-        .find(|p| p.id == id)
+        .iter()
+        .position(|p| p.id == id)
         .ok_or(OverviewError::NoSuchProblem)?;
+    // What the person's activity calls it: the node it is about, as the phone names it.
+    let subject = estate.problems[at]
+        .entities
+        .first()
+        .and_then(|e| estate.name_of(e))
+        .unwrap_or_else(|| estate.problems[at].title.clone());
+    let mut problem = estate.problems.swap_remove(at);
     if !problem.may_decide {
         return Err(OverviewError::NotYours);
     }
@@ -133,8 +141,28 @@ async fn apply_patch(
         .into_iter()
         .next()
         .unwrap_or_else(|| Decision::new(id));
+    let handled = match &change {
+        rules::Change::Handled(h) => Some(*h),
+        _ => None,
+    };
     let next = current.with(change, now);
     save_decision(&state.db, id, &next, me).await?;
+    // "Handled" is the decision a person counts as done today (NAS-2073); taking it back takes
+    // back the record too. An owner or a snooze is not something done, so neither is recorded.
+    match handled {
+        Some(true) => {
+            let entry = activity::Entry {
+                kind: activity::Kind::ProblemHandled,
+                subject_id: id,
+                subject: &subject,
+            };
+            activity::record(&state.db, claims, entry).await;
+        }
+        Some(false) => {
+            activity::forget_latest(&state.db, claims, activity::Kind::ProblemHandled, id).await;
+        }
+        None => {}
+    }
     rules::apply_decisions(std::slice::from_mut(&mut problem), &[next], now);
     Ok(problem)
 }
@@ -182,6 +210,8 @@ pub(super) struct Scope {
     /// admin), the same rule the FinOps pages follow. Anyone else sees only their own calls.
     pub sees_everyone: bool,
     pub org_granted: Vec<String>,
+    /// The caller also sees the agents they may manage (`acl::manages_all`).
+    pub manages: bool,
     /// `None`: everyone.
     pub visible_people: Option<Vec<Uuid>>,
 }
@@ -215,6 +245,7 @@ impl Scope {
             superuser: claims.is_superuser,
             sees_everyone,
             org_granted: listing.org_granted,
+            manages: listing.manages,
             visible_people,
         })
     }
@@ -234,8 +265,9 @@ impl Scope {
 
 /// Marks each of `problems` the caller may decide for everyone who sees it (`may_decide`): a
 /// superuser may decide any; anyone else only one about an agent, harness, workflow or MCP server
-/// they own, or about their own sign-in (which no one else sees). Problems about a model or a
-/// provider are the whole workspace's, so only a superuser decides those. One query for them all.
+/// they own (a workspace manager also one about an agent or MCP server they manage), about a custom provider they added (a member's provider is private to them), or about
+/// their own sign-in (which no one else sees). Problems about a model, or a provider only a
+/// superuser manages, are the whole workspace's, so only a superuser decides those. One query each.
 async fn mark_decidable(
     db: &PgPool,
     scope: &Scope,
@@ -252,13 +284,41 @@ async fn mark_decidable(
     let owned: HashSet<Uuid> = if subjects.is_empty() {
         HashSet::new()
     } else {
-        // Harnesses are agent rows too, so the agents table covers them.
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM agents WHERE id = ANY($1) AND owner_id = $2 \
+        // Harnesses are agent rows too, so the agents table covers them. A workspace manager
+        // also decides about agents and MCP servers in reach (never a harness or a superuser's).
+        sqlx::query_scalar::<_, Uuid>(&format!(
+            "SELECT id FROM agents WHERE id = ANY($1) AND (owner_id = $2 OR ($3 AND {})) \
              UNION SELECT id FROM mafs WHERE id = ANY($1) AND user_id = $2 \
-             UNION SELECT id FROM mcp_connectors WHERE id = ANY($1) AND owner_id = $2",
-        )
+             UNION SELECT id FROM mcp_connectors c WHERE id = ANY($1) AND (owner_id = $2 OR ($3 \
+               AND NOT EXISTS (SELECT 1 FROM users su WHERE su.id = c.owner_id AND su.is_superuser)))",
+            crate::acl::workspace_reach_sql("agents"),
+        ))
         .bind(&subjects)
+        .bind(scope.me)
+        .bind(scope.manages)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    let labels: Vec<String> = problems
+        .iter()
+        .filter_map(|p| {
+            p.entities
+                .first()?
+                .strip_prefix("provider:")
+                .map(str::to_owned)
+        })
+        .collect();
+    let my_providers: HashSet<String> = if labels.is_empty() {
+        HashSet::new()
+    } else {
+        // The same rule as `custom_providers::managed`: its creator manages it (and may sync it).
+        sqlx::query_scalar::<_, String>(
+            "SELECT label FROM custom_providers \
+              WHERE label = ANY($1) AND created_by = $2 AND deleted_at IS NULL",
+        )
+        .bind(&labels)
         .bind(scope.me)
         .fetch_all(db)
         .await?
@@ -266,19 +326,27 @@ async fn mark_decidable(
         .collect()
     };
     for problem in problems {
-        problem.may_decide = may_decide(scope.me, problem, &owned);
+        problem.may_decide = may_decide(scope.me, problem, &owned, &my_providers);
     }
     Ok(())
 }
 
 /// Whether `me`, not a superuser, may decide `problem`, given the subjects among the problems'
-/// that `me` owns.
-fn may_decide(me: Uuid, problem: &Problem, owned: &HashSet<Uuid>) -> bool {
+/// that `me` owns and the labels of the custom providers `me` added.
+fn may_decide(
+    me: Uuid,
+    problem: &Problem,
+    owned: &HashSet<Uuid>,
+    my_providers: &HashSet<String>,
+) -> bool {
     let Some(subject) = problem.entities.first() else {
         return false;
     };
     problem.id == format!("tool-signin:{subject}:{me}")
         || Uuid::parse_str(subject).is_ok_and(|subject| owned.contains(&subject))
+        || subject
+            .strip_prefix("provider:")
+            .is_some_and(|label| my_providers.contains(label))
 }
 
 /// OV-2's body: exactly one change. `null` clears an owner or a snooze; `handled: false` reopens.

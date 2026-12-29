@@ -110,6 +110,11 @@ impl OpenAiProvider {
         if self.cache_key {
             add_cache_key(&mut extra, cfg);
         }
+        // A granted key's calls name the person to OpenAI, so one person's abuse is attributable to
+        // them and not to the whole key.
+        if let Some(grant) = cfg.key_grant.as_ref().filter(|_| cfg.provider == "openai") {
+            extra.insert("safety_identifier".to_string(), json!(grant.end_user));
+        }
         let tools = self.outbound_tools(req, &messages, &cfg.model);
         Ok(Outbound {
             model: &cfg.model,
@@ -185,11 +190,16 @@ impl OpenAiProvider {
 
     /// Map a non-2xx provider response to a [`ProviderError`]. 429 and 5xx are
     /// retryable (transient); other 4xx are request-shape errors and are not.
-    fn status_error(status: reqwest::StatusCode, body: String) -> ProviderError {
+    fn status_error(
+        status: reqwest::StatusCode,
+        headers: reqwest::header::HeaderMap,
+        body: String,
+    ) -> ProviderError {
         ProviderError::Status {
             status: status.as_u16(),
             message: body,
             retryable: status.as_u16() == 429 || status.is_server_error(),
+            headers: Box::new(headers),
         }
     }
 }
@@ -649,8 +659,9 @@ impl ProviderClient for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let mut parsed: ChatResponse = resp
@@ -682,8 +693,9 @@ impl ProviderClient for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         // OpenAI chunks are already in IR shape; parse each, normalize the model.
@@ -732,8 +744,9 @@ impl ProviderClient for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let mut parsed: EmbeddingsResponse = resp
@@ -752,7 +765,10 @@ impl ProviderClient for OpenAiProvider {
     ///
     /// A dialect that reports the same class of failure differently (Azure names the
     /// field in a bare message) gets a second look through
-    /// [`ProviderDialect::extra_droppable_param`].
+    /// [`ProviderDialect::extra_droppable_param`]. A strict Pydantic server (Mistral)
+    /// reports an unknown field as an HTTP 422 instead of a 400; a 422 is read *only*
+    /// through that dialect reader, so an arbitrary 422 is never taken for a droppable
+    /// param and the OpenAI-shaped recognizers keep their 400-only scope.
     fn droppable_param(&self, err: &ProviderError) -> Option<String> {
         let ProviderError::Status {
             status, message, ..
@@ -760,6 +776,9 @@ impl ProviderClient for OpenAiProvider {
         else {
             return None;
         };
+        if *status == 422 {
+            return self.dialect.extra_droppable_param(message);
+        }
         if *status != 400 {
             return None;
         }
@@ -794,6 +813,9 @@ impl ProviderClient for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::test_support::{
+        MISTRAL_BOTH_CAP_FIELDS, MISTRAL_UNKNOWN_FIELD, carries_only_cap,
+    };
     use serde_json::json;
 
     fn resolved(model: &str, temperature: Option<f64>) -> ResolvedConfig {
@@ -817,6 +839,7 @@ mod tests {
             is_coding_agent: false,
             coding_integration: None,
             is_discovered_agent: false,
+            key_grant: None,
         }
     }
 
@@ -1080,6 +1103,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.droppable_param(&unsupported).as_deref(),
@@ -1092,6 +1116,7 @@ mod tests {
             message: json!({ "error": { "code": "invalid_api_key", "param": "temperature" } })
                 .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.droppable_param(&other_400), None);
 
@@ -1100,7 +1125,8 @@ mod tests {
             provider.droppable_param(&ProviderError::Status {
                 status: 500,
                 message: "boom".into(),
-                retryable: true
+                retryable: true,
+                headers: Default::default()
             }),
             None
         );
@@ -1112,7 +1138,8 @@ mod tests {
             provider.droppable_param(&ProviderError::Status {
                 status: 400,
                 message: "not json".into(),
-                retryable: false
+                retryable: false,
+                headers: Default::default()
             }),
             None
         );
@@ -1133,6 +1160,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -1151,6 +1179,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -1169,6 +1198,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -1210,6 +1240,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.repairable_param(&grouped),
@@ -1228,6 +1259,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&no_ceiling), None);
     }
@@ -1266,6 +1298,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&unsupported), None);
     }
@@ -1286,6 +1319,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&other_complaint), None);
 
@@ -1301,6 +1335,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&other_param), None);
 
@@ -1309,7 +1344,8 @@ mod tests {
             provider.repairable_param(&ProviderError::Status {
                 status: 500,
                 message: "boom".into(),
-                retryable: true
+                retryable: true,
+                headers: Default::default()
             }),
             None
         );
@@ -1321,7 +1357,8 @@ mod tests {
             provider.repairable_param(&ProviderError::Status {
                 status: 400,
                 message: "not json".into(),
-                retryable: false
+                retryable: false,
+                headers: Default::default()
             }),
             None
         );
@@ -1823,6 +1860,7 @@ mod tests {
             status: 400,
             message: r#"{"error":{"code":"BadRequest","message":"Unrecognized request argument supplied: max_completion_tokens"}}"#.into(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             azure.droppable_param(&err).as_deref(),
@@ -2005,6 +2043,170 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn rejection(status: u16, body: &str) -> ProviderError {
+        ProviderError::Status {
+            status,
+            message: body.into(),
+            retryable: false,
+            headers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_mistral_422_names_a_droppable_param_through_the_plain_dialect() {
+        let provider = OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        assert_eq!(
+            provider
+                .droppable_param(&rejection(422, MISTRAL_UNKNOWN_FIELD))
+                .as_deref(),
+            Some("definitely_not_a_param")
+        );
+        assert_eq!(
+            provider
+                .droppable_param(&rejection(422, MISTRAL_BOTH_CAP_FIELDS))
+                .as_deref(),
+            Some("max_completion_tokens")
+        );
+
+        // Azure reads its own shape, so the same body is not its rejection to claim.
+        let azure = OpenAiProvider::with_dialect(
+            reqwest::Client::new(),
+            "https://acme.openai.azure.com".into(),
+            ProviderDialect::AzureOpenAi {
+                api_version: "2024-10-21".into(),
+            },
+        );
+        assert_eq!(
+            azure.droppable_param(&rejection(422, MISTRAL_UNKNOWN_FIELD)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_arbitrary_422_is_never_a_droppable_param() {
+        let provider = OpenAiProvider::new(reqwest::Client::new(), "http://x".into());
+        let openai_shaped = json!({
+            "error": {
+                "message": "Unsupported value: 'temperature' does not support 0.1 with this model.",
+                "param": "temperature",
+                "code": "unsupported_value"
+            }
+        })
+        .to_string();
+        for body in [
+            // OpenAI's own droppable shape keeps its 400-only scope.
+            openai_shaped.as_str(),
+            // A different validation failure on a top-level field.
+            r#"{"object":"error","message":{"detail":[{"type":"missing","loc":["body","messages"]}]}}"#,
+            r#"{"detail":"Unprocessable Entity"}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                provider.droppable_param(&rejection(422, body)),
+                None,
+                "body {body}"
+            );
+        }
+        // And the same Mistral body on a status that is neither 400 nor 422 is not read.
+        assert_eq!(
+            provider.droppable_param(&rejection(500, MISTRAL_UNKNOWN_FIELD)),
+            None
+        );
+    }
+
+    /// Assert, through the wire, that one `chat` call sends exactly the cap field `field`
+    /// set to `cap` — and not its alias beside it, which a strict server rejects.
+    async fn assert_chat_sends_only_cap(req: ChatRequest, field: &'static str, cap: i64) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .match_request(move |r| carries_only_cap(r, field, cap))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(ok_completion())
+            .expect(1)
+            .create_async()
+            .await;
+        // Called directly, as react-agent does: no retry loop sits between us and the wire.
+        OpenAiProvider::new(reqwest::Client::new(), server.url())
+            .chat(&req, &resolved("gpt-4o-mini", None))
+            .await
+            .unwrap();
+        mock.assert_async().await;
+    }
+
+    fn chat_request(extra: Value) -> ChatRequest {
+        let mut body = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        body.as_object_mut()
+            .expect("literal is an object")
+            .extend(extra.as_object().expect("extra is an object").clone());
+        serde_json::from_value(body).expect("valid chat request")
+    }
+
+    #[tokio::test]
+    async fn a_named_cap_is_sent_as_the_single_default_max_completion_tokens() {
+        assert_chat_sends_only_cap(
+            chat_request(json!({ "max_tokens": 256 })),
+            "max_completion_tokens",
+            256,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_client_sending_both_spellings_reaches_the_wire_with_one() {
+        // The resolved/named cap wins and replaces the alias; the two never ride together.
+        assert_chat_sends_only_cap(
+            chat_request(json!({ "max_tokens": 256, "max_completion_tokens": 64 })),
+            "max_completion_tokens",
+            256,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_client_alias_alone_passes_through_untouched() {
+        assert_chat_sends_only_cap(
+            chat_request(json!({ "max_completion_tokens": 64 })),
+            "max_completion_tokens",
+            64,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cap_parked_in_extra_goes_out_as_max_tokens_alone() {
+        // The shape the retry loop leaves after a provider refuses `max_completion_tokens`:
+        // the named fields are empty and the cap rides in `extra`. The provider must send
+        // it as it is, not rebuild `max_completion_tokens` beside it.
+        let mut req = chat_request(json!({}));
+        req.extra.insert("max_tokens".to_string(), json!(100));
+        assert_chat_sends_only_cap(req, "max_tokens", 100).await;
+    }
+
+    #[tokio::test]
+    async fn the_streaming_path_also_sends_a_single_max_completion_tokens() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .match_request(|r| carries_only_cap(r, "max_completion_tokens", 100))
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: [DONE]\n\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let stream = OpenAiProvider::new(reqwest::Client::new(), server.url())
+            .chat_stream(
+                &chat_request(json!({ "max_tokens": 100, "stream": true })),
+                &resolved("gpt-4o-mini", None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.count().await, 0); // only `[DONE]`; nothing to parse
+        mock.assert_async().await;
     }
 
     const AGENT: &str = "0f8e4d2a-5c1b-4f3e-9a7d-2b6c8e1f4a90";

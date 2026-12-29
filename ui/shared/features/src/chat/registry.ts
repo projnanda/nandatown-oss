@@ -18,7 +18,15 @@ import {
   sessionRows,
   uploadChatFiles,
 } from './api'
+import {
+  cancelCodingTask,
+  codingSessionKeys,
+  readCodingSession,
+  resubscribeCodingTask,
+  withSteered,
+} from './coding/api'
 import { clearCodingMemory } from './codingMemory'
+import { clearBackgroundFollows } from './coding/follow'
 import { copy } from './copy'
 import { createSignals, type Signals, type SignalsSnapshot } from './signals'
 import { unwrapMessagesPage } from './normalize'
@@ -86,6 +94,15 @@ function build(client: QueryClient, userId: string): { registry: TurnRegistry; s
     onDirectSaved: (sessionId) => {
       if (signals?.openChat() !== sessionId) void invalidateChat(client, sessionId)
     },
+    // Stop on a coding turn: the harness keeps running after its stream closes, so its task is cancelled.
+    cancelTask: (agentId, taskId, signal) => cancelCodingTask(agentId, taskId, uuid(), signal),
+    // Stop before the turn's stream named its task: the session's own record of the turn it runs.
+    runningTask: async (sessionId, signal) =>
+      (await readCodingSession(sessionId, signal)).running_turn_id,
+    // A page that loads while its coding session runs a turn reads that turn from where it is.
+    resubscribeTask: (agentId, taskId, signal) =>
+      resubscribeCodingTask(agentId, taskId, uuid(), signal),
+    steered: withSteered,
   })
   const titleOf = (sessionId: string) =>
     sessionRows(client.getQueryData(chatKeys.list)).find((r) => r.session_id === sessionId)
@@ -118,7 +135,10 @@ function build(client: QueryClient, userId: string): { registry: TurnRegistry; s
  * different account, that tab reloads, since a user switch alone doesn't stop turns until a chat page mounts). */
 export function chatRegistry(client: QueryClient, userId: string): TurnRegistry {
   if (current?.userId !== userId) {
-    if (current) clearSessionLookup()
+    if (current) {
+      clearSessionLookup()
+      clearBackgroundFollows()
+    }
     current?.registry.clearAll()
     current?.unwatch()
     current?.signals.dispose()
@@ -130,6 +150,7 @@ export function chatRegistry(client: QueryClient, userId: string): TurnRegistry 
 
 export function clearChatRegistry() {
   clearCodingMemory()
+  clearBackgroundFollows()
   clearSessionLookup()
   clearHitlIndex()
   resetPendingBackoff()
@@ -171,11 +192,16 @@ export function useChatRegistry(userId: string): TurnRegistry {
   return chatRegistry(useQueryClient(), userId)
 }
 
-/** Refresh the list and this chat's history after a turn changes the server state. */
+/**
+ * Refresh the list and this chat's history after a turn changes the server state, and a coding session's own view and
+ * Code's list of sessions (their sandbox's state, title and last turn; refetched only while a page shows them).
+ */
 export const invalidateChat = (client: QueryClient, sessionId: string) =>
   Promise.all([
     client.invalidateQueries({ queryKey: chatKeys.history(sessionId) }),
     client.invalidateQueries({ queryKey: chatKeys.list }),
+    client.invalidateQueries({ queryKey: codingSessionKeys.session(sessionId) }),
+    client.invalidateQueries({ queryKey: codingSessionKeys.list }),
   ])
 
 /** Dev: a hot reload of the registry aborts its live turns; say so, since a routed reply may be lost (DX-4, NX-10). */

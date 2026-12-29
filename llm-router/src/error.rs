@@ -10,6 +10,8 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use crate::grants::{GrantRefusal, KeyFailure};
+
 /// All error conditions the gateway surfaces to the caller.
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
@@ -66,6 +68,25 @@ pub enum GatewayError {
          runs on your own default LLM config, and you have not set one."
     )]
     NoSharedUserConfig,
+    /// The provider refused the key it was sent, and no fallback answered; the message says
+    /// whose key it was and where to fix it (`providers::rejected_key_error`). A 400 like a
+    /// missing or unreadable secret, because the key needs fixing, not the caller: a 5xx makes
+    /// every harness SDK retry for minutes before the person sees why (Claude Code: ten tries,
+    /// about three minutes), and a 401 would send SDKs into a credential-refresh loop.
+    #[error("Upstream LLM error: {0}")]
+    KeyRejected(String),
+
+    /// A call on a granted key sent something that key may not carry (`granted::check_fields`).
+    /// The text names it. `code` rides in the body.
+    #[error("{0} is not available on a granted key")]
+    NotAvailableOnGrantedKey(String),
+
+    // ── 403 - a key grant refuses the call ───────────────────────────────────
+    /// A key grant covers the caller and says it cannot serve this call. 403, not a status that
+    /// reads as "retry" or "pay": waiting does not fix it. `code` and `on` ride in the body and on
+    /// the response ([`GrantRefusedMark`]).
+    #[error("{}", .0.message)]
+    GrantRefused(GrantRefusal),
 
     // ── 429 - the owner's allowance for this caller is spent ────────────────
     /// A call the deployment would cover (the agent's owner paying for a shared caller, or the
@@ -81,6 +102,16 @@ pub enum GatewayError {
     // ── 502 — upstream provider (steps 4+) ──────────────────────────────────
     #[error("Upstream LLM error: {0}")]
     Upstream(String),
+    /// A provider's failure on a granted call, worded by `granted::replies` so it carries nothing
+    /// of the provider's account. `key_failure` is what the answer said about the key itself (it
+    /// also names the body's `code`); `retry_after` is the provider's own, kept on a 429.
+    #[error("{message}")]
+    GrantedProvider {
+        status: StatusCode,
+        message: &'static str,
+        key_failure: Option<KeyFailure>,
+        retry_after: Option<HeaderValue>,
+    },
     #[error("{message}")]
     Provider { status: StatusCode, message: String },
     /// No model answered in time: 504, so the caller can tell a slow provider from a broken one.
@@ -113,22 +144,35 @@ impl GatewayError {
             | GatewayError::InvalidToken(_)
             | GatewayError::MissingAgentId
             | GatewayError::TokenRevoked => StatusCode::UNAUTHORIZED,
-            GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
+            GatewayError::Forbidden(_) | GatewayError::GrantRefused(_) => StatusCode::FORBIDDEN,
             GatewayError::BadRequest(_)
             | GatewayError::NoRegistryEntry(_)
             | GatewayError::SecretNotFound(_)
             | GatewayError::SecretUnreadable(_)
             | GatewayError::NoApiKey { .. }
-            | GatewayError::NoSharedUserConfig => StatusCode::BAD_REQUEST,
+            | GatewayError::NoSharedUserConfig
+            | GatewayError::KeyRejected(_)
+            | GatewayError::NotAvailableOnGrantedKey(_) => StatusCode::BAD_REQUEST,
             GatewayError::OwnerAllowanceSpent { .. } => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::Upstream(_) => StatusCode::BAD_GATEWAY,
-            GatewayError::Provider { status, .. } => *status,
+            GatewayError::GrantedProvider { status, .. }
+            | GatewayError::Provider { status, .. } => *status,
             GatewayError::UpstreamTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             GatewayError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             GatewayError::StorageUnavailable
             | GatewayError::Busy
             | GatewayError::JwtSecretNotConfigured => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl GatewayError {
+    /// What the provider's answer said about the key behind a granted call, when it said anything.
+    pub(crate) fn key_failure(&self) -> Option<KeyFailure> {
+        match self {
+            GatewayError::GrantedProvider { key_failure, .. } => *key_failure,
+            _ => None,
         }
     }
 }
@@ -147,11 +191,44 @@ impl IntoResponse for GatewayError {
             GatewayError::Internal(_) => "Internal server error".to_string(),
             _ => full,
         };
-        let mut response = (status, error_body(status, &detail)).into_response();
-        if let GatewayError::OwnerAllowanceSpent { retry_after_secs } = self {
-            mark_allowance_spent(&mut response, retry_after_secs);
+        let mut body = error_body(status, &detail);
+        if let GatewayError::GrantRefused(refusal) = &self {
+            body.0["error"]["code"] = json!(refusal.code);
+            body.0["error"]["on"] = json!(refusal.on);
+        }
+        if matches!(self, GatewayError::NotAvailableOnGrantedKey(_)) {
+            body.0["error"]["code"] = json!(NOT_AVAILABLE_ON_GRANTED_KEY);
+        }
+        if let Some(failure) = self.key_failure() {
+            body.0["error"]["code"] = json!(key_failure_code(failure));
+        }
+        let mut response = (status, body).into_response();
+        match self {
+            GatewayError::OwnerAllowanceSpent { retry_after_secs } => {
+                mark_allowance_spent(&mut response, retry_after_secs);
+            }
+            GatewayError::GrantedProvider {
+                retry_after: Some(value),
+                ..
+            } => {
+                response.headers_mut().insert(RETRY_AFTER, value);
+            }
+            GatewayError::GrantRefused(refusal) => mark_grant_refused(&mut response, &refusal),
+            _ => {}
         }
         response
+    }
+}
+
+/// The `code` of [`GatewayError::NotAvailableOnGrantedKey`], in both body shapes.
+pub(crate) const NOT_AVAILABLE_ON_GRANTED_KEY: &str = "not_available_on_granted_key";
+
+/// The `code` of a [`GatewayError::GrantedProvider`] whose answer was about the key, in both
+/// body shapes.
+pub(crate) fn key_failure_code(failure: KeyFailure) -> &'static str {
+    match failure {
+        KeyFailure::Rejected => "provider_key_rejected",
+        KeyFailure::OutOfCredit => "provider_account_out_of_credit",
     }
 }
 
@@ -170,6 +247,21 @@ pub(crate) fn mark_allowance_spent(response: &mut Response, retry_after_secs: u6
     response
         .extensions_mut()
         .insert(AllowanceSpent { retry_after_secs });
+}
+
+/// On a response that refused a call with [`GatewayError::GrantRefused`]: lets a layer around the
+/// router tell that refusal from any other `403` without reading the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantRefusedMark {
+    pub code: &'static str,
+    pub on: &'static str,
+}
+
+pub(crate) fn mark_grant_refused(response: &mut Response, refusal: &GrantRefusal) {
+    response.extensions_mut().insert(GrantRefusedMark {
+        code: refusal.code,
+        on: refusal.on,
+    });
 }
 
 /// The environment variable that holds the platform key for a built-in provider, or `None`
@@ -302,6 +394,10 @@ mod tests {
                 "invalid_request_error",
             ),
             (GatewayError::Upstream("down".into()), "api_error"),
+            (
+                GatewayError::KeyRejected("provider 'anthropic' rejected it".into()),
+                "invalid_request_error",
+            ),
             (GatewayError::StorageUnavailable, "api_error"),
         ];
         for (error, kind) in cases {
@@ -372,6 +468,37 @@ mod tests {
         assert_eq!(body["detail"], "Internal server error");
         assert_eq!(body["error"]["message"], "Internal server error");
         assert!(!body.to_string().contains("password"));
+    }
+
+    #[tokio::test]
+    async fn a_grant_refusal_is_a_403_with_code_and_on_and_is_marked() {
+        let refusal = GrantRefusal {
+            code: "key_paused",
+            on: "agent",
+            message: "this agent's key is paused".into(),
+        };
+        let response = GatewayError::GrantRefused(refusal).into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.extensions().get::<GrantRefusedMark>(),
+            Some(&GrantRefusedMark {
+                code: "key_paused",
+                on: "agent"
+            })
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "key_paused");
+        assert_eq!(body["error"]["on"], "agent");
+        assert_eq!(body["error"]["type"], "permission_error");
+        assert_eq!(body["error"]["message"], "this agent's key is paused");
+        assert_eq!(body["detail"], "this agent's key is paused");
+
+        // Any other 403 is not a grant's refusal.
+        let other = GatewayError::Forbidden("no flow".into()).into_response();
+        assert!(other.extensions().get::<GrantRefusedMark>().is_none());
     }
 
     #[test]

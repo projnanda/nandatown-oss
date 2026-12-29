@@ -1,6 +1,6 @@
 /**
- * Settings (plans/feat-mcp.md §5, owner or superuser): display name, description, server URL (registered servers; an
- * upload's URL is its container's) and Active. `PATCH` sends only changed fields: the server leaves the rest as they
+ * Settings (plans/feat-mcp.md §5, whoever manages it): display name, description, server URL (registered servers; an
+ * upload's URL is its container's; only its owner or a superuser changes it, `can_change_url`) and Active. `PATCH` sends only changed fields: the server leaves the rest as they
  * are. The form remounts after a save (`key`), never `reset()` (the React Compiler rule in CLAUDE.md).
  */
 import { useId, useState } from 'react'
@@ -48,6 +48,9 @@ function SettingsForm({
   const id = useId()
   const update = useUpdateConnector(c.connector_id)
   const uploaded = c.source_kind === 'uploaded_build'
+  const urlLocked = c.can_change_url === false
+  // A URL change by anyone but the owner drops every user's saved sign-in (the server's rule).
+  const resetsSignIns = !c.is_owner && !urlLocked
   const initial: Values = {
     display_name: c.display_name ?? '',
     description: c.description ?? '',
@@ -63,7 +66,8 @@ function SettingsForm({
   const submit = form.handleSubmit((v) => {
     const patch: Record<string, string | boolean | null> = {}
     for (const k of ['display_name', 'description', 'url'] as const)
-      if (v[k].trim() !== initial[k] && !(k === 'url' && uploaded)) patch[k] = v[k].trim()
+      if (v[k].trim() !== initial[k] && !(k === 'url' && (uploaded || urlLocked)))
+        patch[k] = v[k].trim()
     if (active !== initial.is_active) patch.is_active = active
     if (oauth) Object.assign(patch, oauthPatch(initial, v))
     if (!Object.keys(patch).length) {
@@ -108,8 +112,17 @@ function SettingsForm({
                 type="url"
                 autoComplete="off"
                 placeholder={copy.fields.url.placeholder}
+                readOnly={urlLocked}
+                aria-describedby={
+                  urlLocked ? `${id}-url-locked` : resetsSignIns ? `${id}-url-reset` : undefined
+                }
                 {...form.register('url')}
               />
+              {urlLocked ? (
+                <FieldDescription id={`${id}-url-locked`}>{copy.urlOwnerOnly}</FieldDescription>
+              ) : resetsSignIns ? (
+                <FieldDescription id={`${id}-url-reset`}>{copy.urlResetsSignIns}</FieldDescription>
+              ) : null}
             </Field>
           )}
           {oauth ? (

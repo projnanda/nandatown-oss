@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::ir::Usage;
+use crate::resolver::GrantOnCall;
 use crate::routing::attribution::AttributionSource;
 
 /// One usage row to write.
@@ -50,6 +51,9 @@ pub struct UsageRecord {
     pub attribution_source: Option<AttributionSource>,
     /// Whether the platform's key paid for this call (vs. the owner's own secret).
     pub platform_paid: bool,
+    /// The key grant the call ran on (`ResolvedConfig::key_grant`), `None` for a call on the
+    /// caller's own key or the platform's.
+    pub key_grant: Option<GrantOnCall>,
     /// Pre-serialized `metadata.compress` block, or `None` when compression did not run.
     ///
     /// A `Value` rather than a typed struct so this module stays a pure DB concern and does not
@@ -106,11 +110,26 @@ pub struct CallFailure {
     pub class: &'static str,
     /// The provider's HTTP status, when it answered with one.
     pub http_status: Option<u16>,
+    /// The provider turned the request away for its size (a 413, or a prompt over the model's
+    /// context window): a fault of this request, not of the model.
+    pub request_too_large: bool,
 }
 
 impl CallFailure {
     pub const fn new(class: &'static str, http_status: Option<u16>) -> Self {
-        Self { class, http_status }
+        Self {
+            class,
+            http_status,
+            request_too_large: false,
+        }
+    }
+
+    /// A `status` failure, judged by the provider's error text as well as its status.
+    pub fn from_status(status: u16, message: &str) -> Self {
+        Self {
+            request_too_large: status == 413 || names_context_overflow(message),
+            ..Self::new("status", Some(status))
+        }
     }
 
     /// The provider answered with a 4xx other than 408 (timeout) or 429 (rate limit): it turned
@@ -121,6 +140,21 @@ impl CallFailure {
                 .http_status
                 .is_some_and(|code| (400..500).contains(&code) && code != 408 && code != 429)
     }
+}
+
+/// Whether a provider's error text says the prompt exceeded the model's context window, in the
+/// wording OpenAI, Anthropic and the OpenAI-compatible hosts use.
+fn names_context_overflow(message: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "context length",
+        "prompt is too long",
+        "too many tokens",
+    ];
+    let message = message.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| message.contains(phrase))
 }
 
 /// The context every call of one request shares, so each failed attempt of a fallback chain can
@@ -146,6 +180,7 @@ pub struct FailedAttempt {
     pub provider: String,
     pub model: String,
     pub platform_paid: bool,
+    pub key_grant: Option<GrantOnCall>,
     pub latency_ms: i64,
     pub failure: CallFailure,
 }
@@ -169,6 +204,7 @@ impl UsageRecord {
             flow_id: scope.flow_id.clone(),
             attribution_source: scope.attribution_source,
             platform_paid: attempt.platform_paid,
+            key_grant: attempt.key_grant,
             compress_metadata: None,
             brevity_metadata: None,
             compact_tools_metadata: None,
@@ -329,6 +365,7 @@ pub async fn log_usage(
     let metadata: serde_json::Value = build_metadata(MetadataInputs {
         operation_type: record.operation_type,
         platform_paid: record.platform_paid,
+        key_grant: record.key_grant,
         attribution_source: record.attribution_source,
         pricing: priced.provenance(),
         cache_creation: serde_json::to_value(&cache_details).unwrap_or(serde_json::Value::Null),
@@ -716,6 +753,8 @@ struct MetadataInputs {
     /// e.g. `"direct_llm"` (chat) or `"embedding"`; was `token_usage.operation_type`.
     operation_type: &'static str,
     platform_paid: bool,
+    /// The key grant the call ran on; its record is written under `metadata.grant`.
+    key_grant: Option<GrantOnCall>,
     attribution_source: Option<AttributionSource>,
     /// Which rates priced the call, and whether each was matched or inferred.
     pricing: serde_json::Value,
@@ -749,13 +788,21 @@ struct FailureMetadata {
 /// by `platform_paid_agent_usage` (`oss/server/src/router/usage_meta.rs`), so a change to
 /// `key_source` here silently breaks flow billing.
 fn build_metadata(inputs: MetadataInputs) -> serde_json::Value {
+    let key_source = match (&inputs.key_grant, inputs.platform_paid) {
+        (Some(_), _) => "granted",
+        (None, true) => "platform",
+        (None, false) => "user_secret",
+    };
     let mut metadata = serde_json::json!({
         "operation_type": inputs.operation_type,
-        "key_source": if inputs.platform_paid { "platform" } else { "user_secret" },
+        "key_source": key_source,
         "attribution": inputs.attribution_source.map(|s| s.as_label()),
         "pricing": inputs.pricing,
         "cache_creation": inputs.cache_creation,
     });
+    if let Some(grant) = inputs.key_grant {
+        metadata["grant"] = grant.record;
+    }
     if let Some(compress) = inputs.compress {
         metadata["compress"] = compress;
     }
@@ -791,6 +838,7 @@ mod tests {
         MetadataInputs {
             operation_type: "direct_llm",
             platform_paid,
+            key_grant: None,
             attribution_source: None,
             pricing: serde_json::json!({ "source": "Db", "estimated": false }),
             cache_creation: serde_json::Value::Null,
@@ -910,6 +958,7 @@ mod tests {
                 provider: "openai".into(),
                 model: "gpt-4o".into(),
                 platform_paid: false,
+                key_grant: None,
                 latency_ms: 29_000,
                 failure: CallFailure::new("status", Some(503)),
             },

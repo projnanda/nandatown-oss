@@ -47,6 +47,26 @@ impl Level {
         }
     }
 
+    /// Lines kept at the end of each failing CI step, above the runner's exit marker (or the
+    /// whole step when it is shorter). The output that explains a CI failure ends a median 85
+    /// (Travis) to 289 (GitHub Actions) lines above the marker.
+    pub(crate) const fn log_failing_step_lines(self) -> usize {
+        match self {
+            Level::Conservative => 400,
+            Level::Balanced => 200,
+            Level::Aggressive => 100,
+        }
+    }
+
+    /// Lines kept before and after each failure line in a CI log: the detail a failure opens.
+    pub(crate) const fn ci_failure_context(self) -> (usize, usize) {
+        match self {
+            Level::Conservative => (3, 20),
+            Level::Balanced => (2, 10),
+            Level::Aggressive => (1, 5),
+        }
+    }
+
     /// Elements kept at the head and tail of a homogeneous JSON array.
     pub(crate) const fn json_array_head_tail(self) -> (usize, usize) {
         match self {
@@ -98,7 +118,20 @@ pub struct Policy<'r> {
 
     /// Above this, head/tail truncate without detection or parsing. Checked *before* detection,
     /// because the Json rule requires a full parse and a huge malformed blob must not pay for one.
+    /// A log is the exception, up to `max_log_bytes`: see that field.
     pub max_input_bytes: usize,
+
+    /// Logs up to this size are compressed whole even above `max_input_bytes`. Whether an input
+    /// that large is a log is decided on its first 64 KiB, with no full parse, and the log
+    /// compressor is one linear pass; head and tail alone would drop the failure in the middle.
+    pub max_log_bytes: usize,
+
+    /// The most a log over `max_input_bytes` may send. Compressed whole, a log of several MiB can
+    /// still keep hundreds of thousands of tokens — more than a model's context, so the request
+    /// would fail where head and tail alone used to fit. Above this, the compressed log is cut to
+    /// its first and last lines within the budget, so it still sends far more of the failure than
+    /// head and tail of the raw input. Logs under `max_input_bytes` are not affected.
+    pub max_log_output_bytes: usize,
 
     pub types: TypeMask,
     pub level: Level,
@@ -118,6 +151,8 @@ impl Default for Policy<'_> {
             enabled: false,
             min_bytes: 2048,
             max_input_bytes: 1 << 20,
+            max_log_bytes: 16 << 20,
+            max_log_output_bytes: 256 << 10,
             types: TypeMask::DEFAULT,
             level: Level::Conservative,
             dry_run: false,

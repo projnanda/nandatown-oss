@@ -73,6 +73,14 @@ generic vars),
 Reuses the platform's `SECRETS_ENCRYPTION_KEY` (per-user HKDF AES-256-GCM) and
 `DATABASE_URL`.
 
+`PRICE_GATE_MODE` (`enforce`): for a custom provider on Together, Novita, Mistral or Fireworks, offer
+and serve only the models priced by a source the platform can rebuild anywhere and a person checked
+— the provider's own model list, or a reviewed correction in `src/routing/price_corrections.rs`.
+Everything else (Portkey's lagging price book, a seed, a hand-entered row) is hidden from the
+catalog and tier routing, and a call to it is refused with a 400. `warn` only logs the calls it would
+refuse; `off` serves every model. A provider with no such price yet is left ungated, and providers
+outside that list (OpenAI, Anthropic, Azure, a private gateway) are untouched.
+
 Storage: `agents.llm_config` (JSONB; NULL → defaults), `user_secrets` (decrypt via
 `SecretsCrypto::try_for_user`), `token_usage` (written), `model_pricing` (cost trigger).
 

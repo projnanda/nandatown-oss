@@ -18,6 +18,8 @@ import { notesFor, routedReplyText, type Step, type TurnState } from '../a2aRedu
 import {
   agentActivity,
   agentsAsked,
+  toolActivity,
+  DELEGATE_PARALLEL,
   listAgents,
   statusLine,
   type AgentActivity,
@@ -38,6 +40,8 @@ import { isLivePhase, type LiveTurn, type TurnEnd } from '../turnRegistry'
 import { tuning } from '../tuning'
 import type { ChatMessage } from '../types'
 import { Markdown } from './Markdown'
+import { ParallelGroup } from './ParallelGroup'
+import { savedParallelSteps } from '../recorded'
 import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 
@@ -98,9 +102,16 @@ function RoutedStatusLine({ live, now: fixed }: { live: LiveTurn; now?: number }
     ? copy.phaseStarting
     : line.kind === 'asking'
       ? copy.statusAsking(line.agent)
-      : line.kind === 'writing'
-        ? copy.statusWriting
-        : copy.statusWorking
+      : line.kind === 'using'
+        ? line.tool === DELEGATE_PARALLEL
+          ? copy.delegateLabel(
+              live.state.steps.findLast((s) => s.name === DELEGATE_PARALLEL && !s.via)?.subTasks
+                ?.length ?? 0,
+            )
+          : copy.statusUsing(line.tool)
+        : line.kind === 'writing'
+          ? copy.statusWriting
+          : copy.statusWorking
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
   return <WaitingLine label={text} secs={secs} testId="routed-status" />
 }
@@ -252,6 +263,7 @@ export function Activity({
   const listId = useId()
   // A paused turn hasn't ended: its open call waits on the request, so it reads Running.
   const rows = state ? agentActivity(state.steps, !live && !paused) : []
+  const toolRows = state ? toolActivity(state.steps, !live && !paused) : []
   const policies = (state?.steps ?? []).filter((s) => s.kind === 'policy')
   const nameRows =
     !rows.length && names
@@ -262,12 +274,26 @@ export function Activity({
           failed: 0 as const,
         }))
       : []
-  const count = rows.length || nameRows.length
+  // run_dynamic_workflow lanes and the flows names count too: a reloaded parallel turn has no agent rows.
+  const count = new Set([
+    ...rows.map((r) => r.name),
+    ...nameRows.map((r) => r.name),
+    ...(state ? agentsAsked(state) : []),
+    ...(names ?? []),
+  ]).size
+
   // "Didn't finish" is its own summary, not a failure.
   const failed =
-    rows.filter((r) => r.summary === 'failed' || r.summary === 'mixed').length + policies.length
-  if (!count && !policies.length && !flows?.failed) return null
-  if (flows?.failed && !count) {
+    [...rows, ...toolRows].filter((r) => r.summary === 'failed' || r.summary === 'mixed').length +
+    policies.length
+  // run_dynamic_workflow lanes: task cards + View run, shown outside the collapsed list (as StepChips).
+  const parallel = (state?.steps ?? []).filter((s) => !s.via && s.subTasks?.length)
+  const lanes = parallel.map((s) => (
+    <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
+  ))
+  if (!count && !toolRows.length && !policies.length && !parallel.length && !flows?.failed)
+    return null
+  if (flows?.failed && !count && !toolRows.length) {
     return (
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         {copy.agentDetailsUnavailable}{' '}
@@ -293,7 +319,7 @@ export function Activity({
         ) : (
           <ChevronRight className="size-3" aria-hidden />
         )}
-        {copy.activity(count)}
+        {copy.activity(count, toolRows.length)}
         {failed ? (
           <span className="inline-flex items-center gap-0.5 text-destructive">
             <CircleAlert className="size-3" aria-hidden />
@@ -301,13 +327,23 @@ export function Activity({
           </span>
         ) : null}
       </Button>
+      {lanes}
       {open ? (
         <div id={listId} className="space-y-1">
           {/* The turn as a flow: every agent call on one time axis (plans/feat-flows.md F19). */}
           {traceId && !live ? (
             <OpenFlowLink flowId={traceId} size="xs" variant="ghost" className={TOUCH} />
           ) : null}
-          <ul className="space-y-1" aria-label={copy.agentsUsedLabel}>
+          <ul
+            className="space-y-1"
+            aria-label={
+              toolRows.length
+                ? count
+                  ? copy.agentsAndToolsUsedLabel
+                  : copy.toolsUsedLabel
+                : copy.agentsUsedLabel
+            }
+          >
             {(rows.length ? rows : nameRows).map((r) => {
               const note = state ? notesFor(state, r.name) : undefined
               const lastResult = [...r.calls]
@@ -326,6 +362,18 @@ export function Activity({
                 />
               )
             })}
+            {toolRows.map((r) => (
+              <AgentRow
+                key={`tool-${r.name}`}
+                row={r}
+                live={live}
+                excerpt={
+                  [...r.calls].reverse().find((c) => c.detail && c.status !== 'running')?.detail
+                }
+                agents={undefined}
+                traceId={null}
+              />
+            ))}
           </ul>
           {policies.map((p) => {
             const limit = policyLimit(p.detail)
@@ -375,6 +423,7 @@ export function RoutedSavedReply({
   now,
   ctx,
   handlers,
+  link,
 }: {
   m: ChatMessage
   latest: boolean
@@ -382,15 +431,19 @@ export function RoutedSavedReply({
   now?: number
   ctx: RoutedContext
   handlers: RoutedHandlers
+  /** The turn's Copy link (TurnView's, which knows the turn). */
+  link?: React.ReactNode
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const steps = handlers.stepsFor?.(m.id, m.trace_id)
+  const memSteps = handlers.stepsFor?.(m.id, m.trace_id)
+  // After a reload the in-memory steps are gone; rebuild parallel lanes from the saved row.
+  const steps = memSteps?.length ? memSteps : savedParallelSteps(m.metadata)
   const seen = useSeen(ref)
-  const flows = useFlowAgents(m.trace_id, seen && !steps?.length)
+  const flows = useFlowAgents(m.trace_id, seen && !memSteps?.length)
   const { text, stopped } = splitStopped(m)
   const usage = usageFromMessage(m)
   const traceId = m.trace_id
-  const names = steps?.length ? agentsAsked({ steps }) : (flows.data ?? [])
+  const names = memSteps?.length ? agentsAsked({ steps: memSteps }) : (flows.data ?? [])
   const state = steps?.length ? { steps, agentNotes: {} } : undefined
   return (
     <div ref={ref} className="space-y-2">
@@ -405,6 +458,7 @@ export function RoutedSavedReply({
         )}
       >
         <CopyReply text={text} />
+        {link}
         {usage ? <UsageChip usage={usage} /> : null}
         {traceId ? (
           <Button
@@ -425,7 +479,7 @@ export function RoutedSavedReply({
       <Activity
         state={state}
         live={false}
-        names={state ? undefined : flows.data}
+        names={flows.data}
         agents={ctx.agents}
         traceId={m.trace_id ?? null}
         onViewTrace={(id) => handlers.viewTrace(id, false)}

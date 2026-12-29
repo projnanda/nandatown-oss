@@ -353,8 +353,8 @@ async fn list_and_delete_auth_configs() {
     .unwrap();
     assert_eq!(res.status(), 403, "listing auth-configs must require admin");
 
-    // Admin can list.
-    let res = common::as_superuser(
+    // A workspace admin (`role = 'admin'`, no superuser flag) can list.
+    let res = common::as_member(
         server.client.get(server.url("/api/mcp/auth-configs")),
         uid,
         "admin",
@@ -1296,15 +1296,15 @@ async fn pin_unpin_and_pinned_filters_out_revoked_access() {
     let bob_uuid = Uuid::parse_str(bob["id"].as_str().unwrap()).unwrap();
 
     let own_cid = seed_custom_connector(&server, uuid, "pin-own-tool", "none").await;
-    let bobs_cid = seed_custom_connector(&server, bob_uuid, "pin-bobs-tool", "none").await;
 
-    // Pin an inaccessible connector → 404, nothing pinned.
+    // A member pins a connector they cannot reach (the superuser's) → 404, nothing pinned.
+    // The superuser manages every connector, so they reach bob's.
     let res = common::as_member(
         server
             .client
-            .post(server.url(&format!("/api/mcp/connectors/{bobs_cid}/pin"))),
-        uid,
-        "admin",
+            .post(server.url(&format!("/api/mcp/connectors/{own_cid}/pin"))),
+        &bob_uuid.to_string(),
+        "pin-bob",
     )
     .send()
     .await

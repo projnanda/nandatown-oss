@@ -31,6 +31,8 @@ async fn start_shim(token: String, mount: PathBuf) -> SocketAddr {
         workspace: None,
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: mount,
+        reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
     };
     let (tx, rx) = oneshot::channel();

@@ -470,6 +470,39 @@ async fn a_patch_is_refused_for_an_unknown_problem_person_or_shape() {
     server.cleanup().await;
 }
 
+/// A member's custom provider is private to them, so a problem about it is theirs to decide: the
+/// member who added a provider that stopped syncing may take, snooze or close it, like an agent
+/// they own. The rule matches who may sync the provider (`custom_providers::managed`).
+#[tokio::test]
+#[serial]
+async fn the_member_who_added_a_failing_provider_decides_its_problem() {
+    let server = common::TestServer::start().await;
+    let member = seed_user(&server, "ov-prov-member").await;
+    let label = format!("cp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    sqlx::query(
+        "INSERT INTO custom_providers \
+           (label, display_name, base_url, encrypted_api_key, created_by, \
+            last_sync_status, last_sync_error) \
+         VALUES ($1, 'Bedrock Test', 'https://llm.example.com/v1', 'x', $2, 'failed', 'refused')",
+    )
+    .bind(&label)
+    .bind(member)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let id = format!("provider-sync:{label}");
+
+    let bearer = token(member, "ov-prov-member", false);
+    let (_, e) = estate(&server, &bearer, "7d").await;
+    assert_eq!(may_decide(&e, &id), Some(true), "{e}");
+    let (status, text) = patch(&server, &bearer, &id, json!({"owner_id": member})).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = patch(&server, &bearer, &id, json!({"handled": true})).await;
+    assert_eq!(status, 200, "{text}");
+
+    server.cleanup().await;
+}
+
 /// A decision on a problem is everyone's view of it, so on a shared agent only its owner (or a
 /// superuser) makes one, and a new owner must be someone the caller can see: anyone else could
 /// hide the problem from the owner, or probe whether a guessed id is a user.
@@ -590,6 +623,52 @@ async fn a_coding_harness_turn_never_makes_its_model_slow() {
         model["p95_ms"].as_f64().unwrap() < 1000.0,
         "but not its turn time"
     );
+
+    server.cleanup().await;
+}
+
+/// A workspace admin manages a member's agent, so they decide its problem; a superuser's agent stays
+/// out of their reach.
+#[tokio::test]
+#[serial]
+async fn a_workspace_admin_decides_a_members_agents_problem() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "ov-wa-owner").await;
+    let admin = seed_user(&server, "ov-wa-admin").await;
+    let superuser = seed_user(&server, "ov-wa-su").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(admin)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET is_superuser = TRUE WHERE id = $1")
+        .bind(superuser)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let members = seed_agent(&server, owner, "ov-wa-agent").await;
+    let platforms = seed_agent(&server, superuser, "ov-wa-platform").await;
+    seed_runs(&server, members, owner, 40, 20).await;
+    seed_runs(&server, platforms, superuser, 40, 20).await;
+    let (members_problem, platforms_problem) = (
+        format!("agent-failing:{members}"),
+        format!("agent-failing:{platforms}"),
+    );
+
+    let bearer = token(admin, "ov-wa-admin", false);
+    let (_, e) = estate(&server, &bearer, "7d").await;
+    assert_eq!(may_decide(&e, &members_problem), Some(true), "{e}");
+    assert_ne!(may_decide(&e, &platforms_problem), Some(true), "{e}");
+    let (status, text) = patch(&server, &bearer, &members_problem, json!({"handled": true})).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = patch(
+        &server,
+        &bearer,
+        &platforms_problem,
+        json!({"handled": true}),
+    )
+    .await;
+    assert_ne!(status, 200, "{text}");
 
     server.cleanup().await;
 }

@@ -84,6 +84,8 @@ mod tests {
             cache_creation_1h_per_1m: None,
             source: PriceSource::Exact,
             cache_source: PriceSource::Exact,
+            cache_read_source: PriceSource::Exact,
+            cache_creation_source: PriceSource::Exact,
             estimated: false,
             only_cache_estimated: false,
             resolved_as: "test".into(),

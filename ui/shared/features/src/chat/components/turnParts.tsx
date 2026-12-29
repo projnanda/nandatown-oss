@@ -3,6 +3,7 @@
  * Copy, the live waiting line, and the error notice with its one primary action.
  */
 import { Check, ChevronRight, CircleAlert, Copy, Info, Loader2 } from 'lucide-react'
+import { useRouter } from '@tanstack/react-router'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
@@ -14,11 +15,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/t
 import { fmtCostPerOp, fmtLatency, fmtTokens } from '@nasiko/ui/lib/format'
 import { useCopy } from '@nasiko/ui/lib/useCopy'
 import { cn } from '@nasiko/ui/lib/utils'
-import { copy, errorCopy } from '../copy'
+import { copy } from '../copy'
 import { docAnchor } from '../copyDetails'
 import { tuning } from '../tuning'
 import type { ChatRefusal } from '@nasiko/app-core/edition/edition'
-import type { ChatError } from '../errors'
+import { errorWords, type ChatError } from '../errors'
 import type { TurnUsage } from '../format'
 import { DISCLOSE, TOUCH } from './turnStyles'
 
@@ -151,6 +152,24 @@ export function CopyReply({ text }: { text: string }) {
   return <CopyText text={text} label={copy.copyReply} size="xs" variant="ghost" />
 }
 
+/** Copy link on a saved reply's footer: `/chat/<id>?turn=<user message id>`, which opens the chat at this turn. */
+export function CopyTurnLink({ sessionId, turnId }: { sessionId: string; turnId: string }) {
+  const router = useRouter()
+  const { href } = router.buildLocation({
+    to: '/chat/$sessionId',
+    params: { sessionId },
+    search: { turn: turnId },
+  })
+  return (
+    <CopyText
+      text={new URL(href, window.location.origin).toString()}
+      label={copy.copyLink}
+      size="xs"
+      variant="ghost"
+    />
+  )
+}
+
 export type NoticeAction = { label: string; onClick: () => void; primary?: boolean }
 
 /** `details`: routed notices add Copy details (phase, ids, codes) and their doc anchor (v1b §5.6). */
@@ -160,6 +179,7 @@ export function ErrorNotice({
   links,
   details,
   refusal,
+  harness,
 }: {
   error: ChatError
   actions: NoticeAction[]
@@ -167,8 +187,10 @@ export function ErrorNotice({
   details?: string
   /** A layer's words for a failure it recognises (the `chatRefusal` slot), in place of the key's. */
   refusal?: ChatRefusal | null
+  /** A coding session's harness, by its display name, for the words that name it (`errorWords`). */
+  harness?: string
 }) {
-  const c = refusal ?? errorCopy[error.key]
+  const c = refusal ?? errorWords(error, harness)
   // The server's reason is the notice's second line (NAS-1624): it says what went wrong when the key's words can't.
   // A layer's refusal words already say it, so its detail stays under Details.
   const said = refusal ? refusal.detail : error.serverDetail

@@ -1,7 +1,7 @@
 //! The normalized event stream of a coding-agent turn (TECH-2026-019 §7, §10).
 //!
 //! Every event the turn reports — reply text, a thought, a plan, a tool call, an approval, a
-//! mode change, a warning, an error — is one [`Event`]: a fixed envelope (`schema_version`,
+//! mode change, the agent's commands, a warning, an error — is one [`Event`]: a fixed envelope (`schema_version`,
 //! `event`, `seq`, `ts`, `session_id`, `turn_id`) around one [`EventBody`]. [`sse`](super::sse)
 //! sends each as an A2A `working` frame tagged `metadata.kind = event`, so a client reads one
 //! shape whichever agent ran the turn.
@@ -9,22 +9,32 @@
 //! A tool call is reported many times as it runs. [`EventStream`] keeps one record per
 //! `tool_id`: the first event for an id carries everything known, each later one only what
 //! changed, and a client merges them by `tool_id`.
+//!
+//! A subagent's activity (ACP `subagents`, see [`subagents`](super::subagents)) is reported as the
+//! turn's own is, every event of it tagged `subagent` with the subagent's session id, and its tool
+//! calls keyed `<subagent>:<call id>` so no two sessions' calls share a `tool_id`. What is known of
+//! each subagent goes out as a `subagent` event.
 
 use std::collections::HashMap;
 
-use agent_client_protocol::schema::v1::{
-    ContentBlock, EmbeddedResourceResource, PlanEntryPriority, PlanEntryStatus, ToolCall,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, EmbeddedResourceResource, Plan, PlanEntryPriority, PlanEntryStatus,
+    SessionUpdate, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolKind,
 };
 use chrono::{DateTime, Utc};
+use nasiko_acp_client::{SKILL_KIND, skill_loaded};
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::args::{
-    self, AcpDiff, ArgsView, CallInput, DiffView, FileDiff, FileRead, McpInfo, Risk,
+    self, AcpDiff, ArgsView, CallInput, DeclaredChange, DiffView, FileDiff, FileRead, McpInfo, Risk,
 };
+use super::commands::SessionCommand;
 use super::files::{GIT_DIFF_PATH_LIMIT, GitDiff};
 use super::mcp_facts::{McpCall, ToolFacts, ToolLookup};
+use super::modes::scope::WorkspaceRoots;
+use super::subagents::{Asker, KnownSubagent, SubagentEvent, SubagentLog, tool_key};
 
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
 pub const SCHEMA_VERSION: &str = "1.0";
@@ -49,6 +59,14 @@ pub struct Event {
     pub session_id: String,
     /// The frame's `taskId`.
     pub turn_id: String,
+    /// The subagent whose activity this is (its session id); absent for the turn's own session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    /// On a background phase's stream: a change to a tool call the turn that launched the phase
+    /// left open (a Codex command left running), so that turn's call going on, never work of the
+    /// agent's own cycle. Absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turn_call: bool,
     #[serde(flatten)]
     pub body: EventBody,
 }
@@ -75,6 +93,21 @@ pub enum EventBody {
     /// The turn's changed files, as git sees them against `HEAD` after each edit; a client
     /// merges them by `path` into its "Changes" panel.
     Changes(ChangesEvent),
+    /// The `/` commands the agent accepts now: its whole list, replacing any earlier one. Also
+    /// kept on the session (`GET /api/sessions/{id}`'s `available_commands`).
+    Commands {
+        commands: Vec<SessionCommand>,
+    },
+    /// What is known of one of the turn's subagents; a client merges these by `id`.
+    Subagent(Box<SubagentEvent>),
+    /// What is known of one of the session's background tasks, sent whole whenever it changes; a
+    /// client merges these by `id` (`coding::tasks`).
+    Task(Box<super::tasks::KeptTask>),
+    /// A person's message the agent took into the running turn, saved as `message_id`.
+    Steered {
+        message_id: Uuid,
+        text: String,
+    },
     /// A fact about the turn or the session (a call's own risks go in its `tool` event).
     Warning {
         code: String,
@@ -99,6 +132,10 @@ impl EventBody {
             Self::Approval(_) => "approval",
             Self::Mode(_) => "mode",
             Self::Changes(_) => "changes",
+            Self::Commands { .. } => "commands",
+            Self::Subagent(_) => "subagent",
+            Self::Task(_) => "task",
+            Self::Steered { .. } => "steered",
             Self::Warning { .. } => "warning",
             Self::Error { .. } => "error",
         }
@@ -146,6 +183,11 @@ pub struct ToolEvent {
     /// Who decided the call could run, and whether Nasiko could actually stop it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization: Option<Authorization>,
+    /// The call hands work to another agent, as OpenCode's `task` tool does (its subagents are
+    /// not ACP sessions): what for, and to which agent. Sent when first known, and again only if it
+    /// changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
     /// What the call produced, from the agent's ACP content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<Block>>,
@@ -155,6 +197,14 @@ pub struct ToolEvent {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// A tool call that delegates to another agent: its short description and the agent's type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Delegation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -388,6 +438,9 @@ pub struct ApprovalEvent {
     /// What changed between the preview and this approval, so the card can say so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<ApprovalWarning>>,
+    /// The subagent whose tool call this is, when a subagent asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<Asker>,
 }
 
 /// A fact about an approval the human should see before answering.
@@ -437,6 +490,19 @@ pub struct ChangesEvent {
     pub files: Vec<FileDiff>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// Where `files` came from.
+    pub source: ChangeSource,
+}
+
+/// Where a `changes` event's files came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeSource {
+    /// Git's diff of the workspace against `HEAD`.
+    Git,
+    /// The call's own diff, as the agent sent it: the workspace is no git repository, so this is
+    /// what the call says it changed, not what the files now hold against a commit.
+    Agent,
 }
 
 /// Something the stream wants read from the session's workspace before it can say more about a
@@ -517,6 +583,8 @@ struct ToolRecord {
     locations: Vec<Location>,
     /// The diffs the agent proposed before the call ran; they feed `args`.
     proposed: Vec<AcpDiff>,
+    /// What the agent declared each proposed diff is, where it did (Codex's `_meta.kind`).
+    declared: Vec<DeclaredChange>,
     sent_args: Option<ArgsView>,
     /// The risk last sent. Kept apart from `sent_args`: the view is cut, so two inputs that differ
     /// only past the cut render alike and may still be judged differently.
@@ -530,6 +598,13 @@ struct ToolRecord {
     mcp: Option<McpCall>,
     /// The MCP facts last sent.
     sent_mcp: Option<McpInfo>,
+    /// The delegation last sent.
+    sent_delegation: Option<Delegation>,
+    /// The diffs the agent reported after the call started that differ from its proposal: the
+    /// change as applied.
+    applied: Vec<AcpDiff>,
+    /// The subagent whose call this is (its session id); `None` for the turn's own.
+    subagent: Option<String>,
 }
 
 /// Builds a turn's events in order, numbering them and keeping one record per tool call.
@@ -537,6 +612,8 @@ pub struct EventStream {
     session_id: String,
     turn_id: String,
     agent: String,
+    /// The session's own directories, which a call's risk is judged against.
+    roots: WorkspaceRoots,
     seq: u64,
     tools: HashMap<String, ToolRecord>,
     /// Reply text since the last tool call: the closing answer, if the turn ends now.
@@ -553,6 +630,27 @@ pub struct EventStream {
     order: Vec<String>,
     /// Approvals that have ended: a late check of their files has nothing left to warn.
     settled: std::collections::HashSet<Uuid>,
+    /// What is known of the turn's subagents.
+    subagents: SubagentLog,
+    /// What is known of the session's background tasks.
+    tasks: super::tasks::TaskLog,
+}
+
+/// What a stream that goes on from an earlier one starts from ([`EventStream::seeded`]): a
+/// background phase's from the turn that launched it, so what it says of a subagent never resets
+/// what the turn said, and a card the turn showed is still its subagent's when it settles.
+#[derive(Debug, Clone, Default)]
+pub struct StreamSeed {
+    /// The subagents as the earlier stream knew them.
+    pub subagents: Vec<KnownSubagent>,
+    /// The subagent whose call each of these tool ids is (`subagents::tool_key`): the calls the
+    /// questions carried over were asked for, which a subagent's known calls may not name.
+    pub tool_owners: Vec<(String, String)>,
+    /// The `seq` the task's stream got to before this one: its first event is numbered after it.
+    /// `0` for a task's first stream.
+    pub last_seq: u64,
+    /// The background tasks as the earlier stream knew them.
+    pub tasks: Vec<super::tasks::KeptTask>,
 }
 
 /// A terminal as far as the stream knows it.
@@ -568,6 +666,7 @@ impl EventStream {
             session_id,
             turn_id,
             agent,
+            roots: WorkspaceRoots::default(),
             seq: 0,
             tools: HashMap::new(),
             tail: String::new(),
@@ -577,7 +676,15 @@ impl EventStream {
             terminals: HashMap::new(),
             order: Vec::new(),
             settled: std::collections::HashSet::new(),
+            subagents: SubagentLog::default(),
+            tasks: super::tasks::TaskLog::default(),
         }
+    }
+
+    /// Judge each call's risk against `roots`, the session's own directories.
+    pub fn judged_within(mut self, roots: WorkspaceRoots) -> Self {
+        self.roots = roots;
+        self
     }
 
     /// What Nasiko learned of a terminal it runs for the agent: its command, output or exit, and
@@ -639,9 +746,43 @@ impl EventStream {
         tool.authorization.is_some().then(|| self.tool_event(tool))
     }
 
-    /// Every event leaves through here, so this is where secrets are masked: the stream's own
-    /// records stay raw (see [`event_mask`](super::event_mask)).
+    /// The stream going on from an earlier one that ended as `seed` says: its subagents known as
+    /// they were, each of their calls theirs, its events numbered on.
+    pub fn seeded(mut self, seed: StreamSeed) -> Self {
+        self.seq = seed.last_seq;
+        let calls = seed.subagents.iter().flat_map(|subagent| {
+            subagent
+                .tool_ids
+                .iter()
+                .map(|acp_id| (tool_key(Some(&subagent.id), acp_id), subagent.id.clone()))
+        });
+        let owned: Vec<(String, String)> = calls.chain(seed.tool_owners).collect();
+        for (tool_id, subagent) in owned {
+            self.own(tool_id, subagent);
+        }
+        self.subagents.seed(&seed.subagents);
+        self.tasks = super::tasks::TaskLog::seeded(seed.tasks);
+        self
+    }
+
+    /// Note that the call `tool_id` is `subagent`'s.
+    fn own(&mut self, tool_id: String, subagent: String) {
+        if !self.tools.contains_key(&tool_id) {
+            self.order.push(tool_id.clone());
+        }
+        let record = self.tools.entry(tool_id).or_default();
+        record.subagent.get_or_insert(subagent);
+    }
+
+    /// An event of the turn's own session.
     fn event(&mut self, body: EventBody) -> Event {
+        self.event_in(None, body)
+    }
+
+    /// Every event leaves through here, so this is where secrets are masked: the stream's own
+    /// records stay raw (see [`event_mask`](super::event_mask)). `subagent` tags the event with the
+    /// subagent whose activity it is.
+    fn event_in(&mut self, subagent: Option<String>, body: EventBody) -> Event {
         self.seq += 1;
         Event {
             schema_version: SCHEMA_VERSION,
@@ -649,6 +790,8 @@ impl EventStream {
             ts: Utc::now(),
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
+            subagent,
+            turn_call: false,
             body: super::event_mask::masked(body),
         }
     }
@@ -682,6 +825,35 @@ impl EventStream {
         self.event(EventBody::Plan { entries })
     }
 
+    /// The commands the agent accepts now.
+    pub fn commands(&mut self, commands: Vec<SessionCommand>) -> Event {
+        self.event(EventBody::Commands { commands })
+    }
+
+    /// A background task update, sent on the session of the subagent `parent` (`None`: the root):
+    /// the task as it stands now, when this changed it.
+    pub fn task(
+        &mut self,
+        parent: Option<&str>,
+        update: &nasiko_acp_client::AsyncTaskUpdate,
+    ) -> Option<Event> {
+        let task = self.tasks.observe(parent, update, Utc::now())?;
+        Some(self.event(EventBody::Task(Box::new(task))))
+    }
+
+    /// A background task the server knows whole (one a call left open stands for), when it is
+    /// news to the stream.
+    pub fn task_known(&mut self, task: super::tasks::KeptTask) -> Option<Event> {
+        self.tasks
+            .know(task.clone())
+            .then(|| self.event(EventBody::Task(Box::new(task))))
+    }
+
+    /// A person's message the agent took into the turn.
+    pub fn steered(&mut self, message_id: Uuid, text: String) -> Event {
+        self.event(EventBody::Steered { message_id, text })
+    }
+
     /// A fact about the turn itself, not about one call.
     pub fn warning(&mut self, code: &str, message: &str) -> Event {
         self.event(EventBody::Warning {
@@ -701,7 +873,82 @@ impl EventStream {
     /// A tool call the agent announced. Sent whole; a repeat of a known id is treated as an
     /// update, so nothing already sent is sent again.
     pub fn tool_call(&mut self, call: &ToolCall) -> Event {
+        self.tool_call_in(None, call)
+    }
+
+    /// A change to a tool call. `None` when it changes nothing a client shows.
+    pub fn tool_update(&mut self, update: &ToolCallUpdate) -> Option<Event> {
+        self.tool_update_in(None, update)
+    }
+
+    /// A change to a tool call the turn that launched this background phase left open, marked
+    /// `turn_call`. `None` when it changes nothing a client shows.
+    pub fn turn_call_update(&mut self, update: &ToolCallUpdate) -> Option<Event> {
+        let mut event = self.tool_update_in(None, update)?;
+        event.turn_call = true;
+        Some(event)
+    }
+
+    /// What one of the turn's own updates says about its subagents: one announced or patched, a
+    /// message to or from one, a call that names one.
+    pub fn subagent_facts(&mut self, update: &SessionUpdate) -> Vec<Event> {
+        self.subagent_events(None, update)
+    }
+
+    /// One update of the subagent `child`: its text, thoughts, plan and tool calls as the turn's
+    /// own are reported, tagged with it (its text is never the turn's reply), then what the update
+    /// says about the subagents.
+    pub fn subagent_update(&mut self, child: &str, update: &SessionUpdate) -> Vec<Event> {
+        let tag = Some(child.to_owned());
+        let mut out = Vec::new();
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let Some(text) = chunk_text(chunk) {
+                    let body = EventBody::Message {
+                        text: text.to_owned(),
+                        is_final: false,
+                    };
+                    out.push(self.event_in(tag, body));
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let Some(text) = chunk_text(chunk) {
+                    let body = EventBody::Thought {
+                        text: text.to_owned(),
+                    };
+                    out.push(self.event_in(tag, body));
+                }
+            }
+            SessionUpdate::Plan(plan) => {
+                let body = EventBody::Plan {
+                    entries: plan_entries(plan),
+                };
+                out.push(self.event_in(tag, body));
+            }
+            SessionUpdate::ToolCall(call) => out.push(self.tool_call_in(Some(child), call)),
+            SessionUpdate::ToolCallUpdate(change) => {
+                out.extend(self.tool_update_in(Some(child), change));
+            }
+            _ => {}
+        }
+        out.extend(self.subagent_events(Some(child), update));
+        out
+    }
+
+    /// The `subagent` events for what `update`, on `transcript`, changed of the turn's subagents.
+    fn subagent_events(&mut self, transcript: Option<&str>, update: &SessionUpdate) -> Vec<Event> {
+        let changes = self.subagents.observe(transcript, update, Utc::now());
+        self.subagents
+            .events(changes)
+            .into_iter()
+            .map(|subagent| self.event(EventBody::Subagent(Box::new(subagent))))
+            .collect()
+    }
+
+    /// A tool call announced in `subagent`'s session, or the turn's own when `None`.
+    fn tool_call_in(&mut self, subagent: Option<&str>, call: &ToolCall) -> Event {
         let fields = ToolFields {
+            subagent,
             kind: Some(kind_name(&call.kind)),
             name: call.name.clone(),
             title: Some(call.title.clone()),
@@ -712,14 +959,15 @@ impl EventStream {
             content: Some(&call.content),
             raw_output: call.raw_output.clone(),
         };
-        let tool = self.apply(call.tool_call_id.0.to_string(), fields);
+        let tool = self.apply(tool_key(subagent, &call.tool_call_id.0), fields);
         self.tool_event(tool)
     }
 
-    /// A change to a tool call. `None` when it changes nothing a client shows.
-    pub fn tool_update(&mut self, update: &ToolCallUpdate) -> Option<Event> {
+    /// A change to a tool call in `subagent`'s session, or the turn's own when `None`.
+    fn tool_update_in(&mut self, subagent: Option<&str>, update: &ToolCallUpdate) -> Option<Event> {
         let f = &update.fields;
         let fields = ToolFields {
+            subagent,
             kind: f.kind.as_ref().map(kind_name),
             name: f.name.clone(),
             title: f.title.clone(),
@@ -730,7 +978,7 @@ impl EventStream {
             content: f.content.as_ref(),
             raw_output: f.raw_output.clone(),
         };
-        let tool = self.apply(update.tool_call_id.0.to_string(), fields);
+        let tool = self.apply(tool_key(subagent, &update.tool_call_id.0), fields);
         (tool != ToolEvent::default_for(&tool.tool_id)).then(|| self.tool_event(tool))
     }
 
@@ -743,7 +991,14 @@ impl EventStream {
         question: &serde_json::Value,
         expires_at: Option<DateTime<Utc>>,
     ) -> Vec<Event> {
-        let tool_id = approval_tool_id(question).to_owned();
+        let tool_id = approval_tool_id(question);
+        let asked_by = Asker::of_question(question);
+        if let Some(asker) = &asked_by
+            && !tool_id.is_empty()
+        {
+            let record = self.tools.entry(tool_id.clone()).or_default();
+            record.subagent.get_or_insert_with(|| asker.id.clone());
+        }
         let mut events = Vec::with_capacity(2);
         if let Some(e) = self.set_status(&tool_id, ToolStatus::AwaitingApproval) {
             events.push(e);
@@ -760,15 +1015,20 @@ impl EventStream {
                 paths,
             });
         }
-        events.push(self.event(EventBody::Approval(ApprovalEvent {
-            hitl_id,
-            tool_id,
-            status: ApprovalStatus::Pending,
-            options,
-            scopes: Some(APPROVAL_SCOPES.to_vec()),
-            expires_at,
-            ..ApprovalEvent::default()
-        })));
+        let tag = asked_by.as_ref().map(|asker| asker.id.clone());
+        events.push(self.event_in(
+            tag,
+            EventBody::Approval(ApprovalEvent {
+                hitl_id,
+                tool_id,
+                status: ApprovalStatus::Pending,
+                options,
+                scopes: Some(APPROVAL_SCOPES.to_vec()),
+                expires_at,
+                asked_by,
+                ..ApprovalEvent::default()
+            }),
+        ));
         events
     }
 
@@ -788,13 +1048,18 @@ impl EventStream {
             .iter()
             .map(|path| ApprovalWarning::changed_since_preview(path))
             .collect();
-        Some(self.event(EventBody::Approval(ApprovalEvent {
-            hitl_id,
-            tool_id: tool_id.to_owned(),
-            status: ApprovalStatus::Pending,
-            warnings: Some(warnings),
-            ..ApprovalEvent::default()
-        })))
+        let asked_by = self.asked_by(tool_id);
+        Some(self.event_in(
+            asked_by.as_ref().map(|asker| asker.id.clone()),
+            EventBody::Approval(ApprovalEvent {
+                hitl_id,
+                tool_id: tool_id.to_owned(),
+                status: ApprovalStatus::Pending,
+                warnings: Some(warnings),
+                asked_by,
+                ..ApprovalEvent::default()
+            }),
+        ))
     }
 
     /// A pending approval ended: the approval's outcome, then the call's new status. An
@@ -809,21 +1074,40 @@ impl EventStream {
         };
         let approved = settled.status == ApprovalStatus::Approved;
         self.settled.insert(settled.hitl_id);
-        let approval = self.event(EventBody::Approval(ApprovalEvent {
-            hitl_id: settled.hitl_id,
-            tool_id: settled.tool_id.clone(),
-            status: settled.status,
-            chosen,
-            scope: settled.scope.filter(|_| approved),
-            note: settled.note.filter(|n| !approved && !n.trim().is_empty()),
-            warnings: (!settled.warnings.is_empty()).then_some(settled.warnings),
-            ..ApprovalEvent::default()
-        }));
+        let asked_by = self.asked_by(&settled.tool_id);
+        let approval = self.event_in(
+            asked_by.as_ref().map(|asker| asker.id.clone()),
+            EventBody::Approval(ApprovalEvent {
+                hitl_id: settled.hitl_id,
+                tool_id: settled.tool_id.clone(),
+                status: settled.status,
+                chosen,
+                scope: settled.scope.filter(|_| approved),
+                note: settled.note.filter(|n| !approved && !n.trim().is_empty()),
+                warnings: (!settled.warnings.is_empty()).then_some(settled.warnings),
+                asked_by,
+                ..ApprovalEvent::default()
+            }),
+        );
         let mut events = vec![approval];
         if let Some(e) = self.set_status(&settled.tool_id, tool_status) {
             events.push(e);
         }
         events
+    }
+
+    /// The subagent whose call `tool_id` is, as an approval names it; `None` for the turn's own.
+    fn asked_by(&self, tool_id: &str) -> Option<Asker> {
+        let id = self.tools.get(tool_id)?.subagent.clone()?;
+        Some(Asker {
+            title: self.subagents.title(&id).map(str::to_owned),
+            id,
+        })
+    }
+
+    /// The subagent whose call `tool_id` is; `None` for the turn's own.
+    fn owner_of(&self, tool_id: &str) -> Option<String> {
+        self.tools.get(tool_id)?.subagent.clone()
     }
 
     /// Reads the stream wants done, oldest first. Each is asked for once.
@@ -863,6 +1147,7 @@ impl EventStream {
         let scope = RenderScope {
             agent: &self.agent,
             session_id: &self.session_id,
+            roots: &self.roots,
             tool_id,
             finished: record.status == Some(ToolStatus::Completed),
         };
@@ -870,8 +1155,9 @@ impl EventStream {
         self.work.extend(queued);
         // Not `tool_event`: this decorates an earlier call, it is not a new one ending the run of
         // text before it, and the agent may already be writing its closing answer.
+        let owner = self.owner_of(tool_id);
         (tool != ToolEvent::default_for(tool_id))
-            .then(|| self.event(EventBody::Tool(Box::new(tool))))
+            .then(|| self.event_in(owner, EventBody::Tool(Box::new(tool))))
     }
 
     /// The files a call's diff changes (where each is now, a move's old path), each once: what an
@@ -903,7 +1189,7 @@ impl EventStream {
                 *file = args::upgrade(file, read);
             }
         }
-        let risk = args::risk(&args::Asked::diff(&view.files), None);
+        let risk = args::risk(&args::Asked::diff(&view.files), None, &self.roots);
         let view = ArgsView::Diff(view);
         if record.sent_args.as_ref() == Some(&view) {
             return None;
@@ -955,6 +1241,9 @@ impl EventStream {
             };
             changes.files = args::bounded(&changes.files, Some(link));
             out.push(self.event(EventBody::Changes(changes)));
+        }
+        if diff == GitDiff::NoRepo {
+            out.extend(self.agent_changes(tool_id));
         }
         let answered = files.is_some();
         out.extend(self.git_block(tool_id, files, &diff));
@@ -1010,7 +1299,23 @@ impl EventStream {
         (!changed.is_empty() || !removed.is_empty()).then_some(ChangesEvent {
             files: changed,
             removed,
+            source: ChangeSource::Git,
         })
+    }
+
+    /// With no git repository, the call's own diff is all that says what it changed: the panel
+    /// takes it as the agent sent it (exact where its file was read), marked as the agent's. Nothing
+    /// leaves the panel: without git nothing says a file is back as it was. No file carries a link
+    /// to its whole diff, which the session's diff route takes from git.
+    fn agent_changes(&mut self, tool_id: &str) -> Option<Event> {
+        let files = agent_files(self.tools.get(tool_id)?);
+        if files.is_empty() {
+            return None;
+        }
+        let mut changes = self.update_changes(&[], &files, false)?;
+        changes.source = ChangeSource::Agent;
+        changes.files = args::bounded(&changes.files, None);
+        Some(self.event(EventBody::Changes(changes)))
     }
 
     /// The block a call without a diff of its own gets from git: the change, when it shows
@@ -1076,9 +1381,13 @@ impl EventStream {
     }
 
     fn tool_event(&mut self, tool: ToolEvent) -> Event {
-        // A tool call ends the run of text before it, so that text isn't the closing answer.
-        self.tail.clear();
-        self.event(EventBody::Tool(Box::new(tool)))
+        let owner = self.owner_of(&tool.tool_id);
+        // A call of the turn's own ends the run of text before it, so that text isn't the closing
+        // answer. A subagent's call is not part of the turn's text.
+        if owner.is_none() {
+            self.tail.clear();
+        }
+        self.event_in(owner, EventBody::Tool(Box::new(tool)))
     }
 
     /// Fold `fields` into the record for `tool_id` and return what changed.
@@ -1094,16 +1403,22 @@ impl EventStream {
         let (meta, streamed) = split_terminal_meta(fields.meta);
         let streamed_ids = absorb_terminal_meta(&mut self.terminals, streamed);
         let record = self.tools.entry(tool_id.clone()).or_default();
+        if record.subagent.is_none() {
+            record.subagent = fields.subagent.map(str::to_owned);
+        }
         let mut tool = ToolEvent::default_for(&tool_id);
         tool.tool_name = changed(&mut record.name, fields.name);
-        tool.title = changed(&mut record.title, fields.title);
+        // The files a call starts from are an input to its view (a path list, a Codex move's source).
+        let mut locations_changed = false;
         if let Some(locations) = fields.locations {
-            record.locations = locations.iter().map(location).collect();
+            let locations: Vec<Location> = locations.iter().map(location).collect();
+            locations_changed = record.locations != locations;
+            record.locations = locations;
             tool.locations = Some(record.locations.clone());
         }
 
         // What the call will do: rendered again whenever an input to the view changes.
-        let mut inputs_changed = false;
+        let mut inputs_changed = locations_changed;
         if fields.kind.is_some() && record.acp_kind != fields.kind {
             record.acp_kind = fields.kind;
             inputs_changed = true;
@@ -1116,6 +1431,9 @@ impl EventStream {
             record.meta = meta;
             inputs_changed = true;
         }
+        // A skill load is titled by its skill, not by the adapter's `Load skill: <name>`.
+        let title = skill_of(record).or(fields.title);
+        tool.title = changed(&mut record.title, title);
         // The agent's first diffs, before the call runs, are its proposal and go in `args`. A
         // diff reported later is the change as applied: a block, when it differs.
         let diffs: Vec<AcpDiff> = fields
@@ -1124,16 +1442,26 @@ impl EventStream {
             .flatten()
             .filter_map(acp_diff)
             .collect();
+        let declared: Vec<DeclaredChange> = fields
+            .content
+            .into_iter()
+            .flatten()
+            .filter_map(declared_change)
+            .collect();
         let mut applied = Vec::new();
         if !diffs.is_empty() {
             if record.proposed.is_empty() && !record.status.is_some_and(started) {
                 record.proposed = diffs;
+                record.declared = declared;
                 inputs_changed = true;
             } else {
                 applied = diffs
                     .into_iter()
                     .filter(|d| !record.proposed.contains(d))
                     .collect();
+                if !applied.is_empty() {
+                    record.applied.clone_from(&applied);
+                }
             }
         }
         inputs_changed |= McpCall::read(
@@ -1152,12 +1480,14 @@ impl EventStream {
             let scope = RenderScope {
                 agent: &agent,
                 session_id: &session_id,
+                roots: &self.roots,
                 tool_id: &tool_id,
                 finished: fields.status == Some(ToolStatus::Completed)
                     || record.status == Some(ToolStatus::Completed),
             };
             render_call(record, &scope, &mut tool, &mut queued);
         }
+        tool.delegation = send_delegation(record);
 
         if let Some(status) = fields.status
             && record.status != Some(status)
@@ -1268,6 +1598,8 @@ impl EventStream {
 struct RenderScope<'a> {
     agent: &'a str,
     session_id: &'a str,
+    /// The session's own directories, which the call's risk is judged against.
+    roots: &'a WorkspaceRoots,
     tool_id: &'a str,
     /// Whether the call has finished: only then is its change in the workspace to fetch whole.
     finished: bool,
@@ -1295,15 +1627,19 @@ fn render_call(
             None => record.raw_input.as_ref(),
         },
         diffs: &record.proposed,
+        declared: &record.declared,
         meta: record.meta.as_ref(),
         locations: &record.locations,
         mcp: record.mcp.as_ref().map(McpCall::input),
     };
     let rendered = args::render_args(&call);
-    let kind = rendered
-        .as_ref()
-        .and_then(|r| r.kind)
-        .map_or_else(|| acp_kind.clone(), str::to_owned);
+    let kind = match skill_of(record) {
+        Some(_) => SKILL_KIND.to_owned(),
+        None => rendered
+            .as_ref()
+            .and_then(|r| r.kind)
+            .map_or_else(|| acp_kind.clone(), str::to_owned),
+    };
     let mut view_changed = false;
     let asked = match rendered {
         Some(rendered) => {
@@ -1314,7 +1650,7 @@ fn render_call(
         None => record.mcp.as_ref().map(|_| args::Asked::Nothing),
     };
     if let Some(asked) = asked {
-        send_risk(record, &asked, view_changed, tool);
+        send_risk(record, &asked, scope.roots, view_changed, tool);
     }
     send_mcp_info(record, tool);
     tool.tool_kind = changed(&mut record.kind, Some(kind));
@@ -1363,13 +1699,14 @@ fn send_view(
 fn send_risk(
     record: &mut ToolRecord,
     asked: &args::Asked,
+    roots: &WorkspaceRoots,
     view_changed: bool,
     tool: &mut ToolEvent,
 ) {
     let risk = match &record.mcp {
-        Some(mcp) if mcp.is_unresolved() => args::risk(&args::Asked::McpToolUnknown, None),
-        Some(mcp) => args::risk(asked, mcp.found().map(|found| &found.facts)),
-        None => args::risk(asked, None),
+        Some(mcp) if mcp.is_unresolved() => args::risk(&args::Asked::McpToolUnknown, None, roots),
+        Some(mcp) => args::risk(asked, mcp.found().map(|found| &found.facts), roots),
+        None => args::risk(asked, None, roots),
     };
     if view_changed || record.sent_risk.as_ref() != Some(&risk) {
         tool.risk = Some(risk.clone());
@@ -1401,6 +1738,8 @@ fn shown_args(view: &ArgsView, link: Option<args::DiffLink<'_>>) -> ArgsView {
 
 /// The parts of a tool call or an update, normalized.
 struct ToolFields<'a> {
+    /// The subagent whose session the call is in; `None` for the turn's own.
+    subagent: Option<&'a str>,
     kind: Option<String>,
     name: Option<String>,
     title: Option<String>,
@@ -1565,12 +1904,84 @@ fn same_path(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
 }
 
-/// The tool call an approval question is about.
-pub(crate) fn approval_tool_id(question: &serde_json::Value) -> &str {
-    question
+/// The tool call an approval question is about, keyed as the stream keys it: the call of the
+/// subagent the question names (`subagent`), or the turn's own.
+pub(crate) fn approval_tool_id(question: &serde_json::Value) -> String {
+    let acp_id = question
         .pointer("/tool_call/toolCallId")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if acp_id.is_empty() {
+        return String::new();
+    }
+    let asker = Asker::of_question(question);
+    tool_key(asker.as_ref().map(|asker| asker.id.as_str()), acp_id)
+}
+
+/// The text of a message or thought chunk, when it is non-empty text.
+fn chunk_text(chunk: &ContentChunk) -> Option<&str> {
+    match &chunk.content {
+        ContentBlock::Text(text) if !text.text.is_empty() => Some(&text.text),
+        _ => None,
+    }
+}
+
+/// An ACP plan's entries as the `plan` event carries them.
+pub(crate) fn plan_entries(plan: &Plan) -> Vec<PlanEntry> {
+    plan.entries
+        .iter()
+        .map(|entry| PlanEntry {
+            content: entry.content.clone(),
+            priority: entry.priority.clone(),
+            status: entry.status.clone(),
+        })
+        .collect()
+}
+
+/// The files a call changed by its own account, for a workspace git cannot answer for: its diff as
+/// applied when that differs from its proposal, else its proposal as the call's view shows it.
+fn agent_files(record: &ToolRecord) -> Vec<FileDiff> {
+    if !record.applied.is_empty() {
+        let kind = record.acp_kind.as_deref().unwrap_or("other");
+        return args::acp_files(&record.applied, kind);
+    }
+    match record.sent_args.as_ref() {
+        Some(ArgsView::Diff(view)) => view.files.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The call's delegation, when it is new: see [`delegation_of`].
+fn send_delegation(record: &mut ToolRecord) -> Option<Delegation> {
+    let delegation = delegation_of(record.raw_input.as_ref())?;
+    if record.sent_delegation.as_ref() == Some(&delegation) {
+        return None;
+    }
+    record.sent_delegation = Some(delegation.clone());
+    Some(delegation)
+}
+
+/// The delegation a call's input describes: an agent type to hand work to (`subagent_type`), with
+/// the task (`prompt`) or what it is for (`description`). OpenCode's `task` tool takes exactly
+/// these (`{description, prompt, subagent_type}`, ACP kind `think`), and so does Claude Code's
+/// Agent/Task tool, which a client offered subagents is shown only as session messages.
+fn delegation_of(raw_input: Option<&serde_json::Value>) -> Option<Delegation> {
+    let input = raw_input?;
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let agent = text("subagent_type")?;
+    if text("prompt").is_none() && text("description").is_none() {
+        return None;
+    }
+    Some(Delegation {
+        description: text("description").map(str::to_owned),
+        agent: agent.to_owned(),
+    })
 }
 
 /// `new` when it differs from what was last sent (and remember it), else `None`.
@@ -1588,6 +1999,15 @@ fn started(status: ToolStatus) -> bool {
     !matches!(
         status,
         ToolStatus::Pending | ToolStatus::AwaitingApproval | ToolStatus::Approved
+    )
+}
+
+/// The skill the call loads, once a frame has named it (`nasiko_acp_client::skill_loaded`).
+fn skill_of(record: &ToolRecord) -> Option<String> {
+    skill_loaded(
+        record.meta.as_ref().and_then(serde_json::Value::as_object),
+        record.name.as_deref(),
+        record.raw_input.as_ref(),
     )
 }
 
@@ -1614,6 +2034,16 @@ fn acp_diff(content: &ToolCallContent) -> Option<AcpDiff> {
             old_text: d.old_text.clone(),
             new_text: d.new_text.clone(),
         }),
+        _ => None,
+    }
+}
+
+/// What a diff content item's `_meta` declares its change is (Codex's `kind`), if anything.
+fn declared_change(content: &ToolCallContent) -> Option<DeclaredChange> {
+    match content {
+        ToolCallContent::Diff(d) => {
+            DeclaredChange::of(&d.path.display().to_string(), d.meta.as_ref())
+        }
         _ => None,
     }
 }
@@ -1711,7 +2141,7 @@ pub(crate) fn error_code(err: &nasiko_acp_client::AcpError) -> (&'static str, bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         Diff, Terminal, ToolCallLocation, ToolCallUpdateFields,
     };
 
@@ -3161,5 +3591,55 @@ mod tests {
                 "a command's text names no file to read"
             );
         }
+    }
+
+    /// Claude Code loading a skill (`tests/fixtures/adapter_captures/claude-code/skills/
+    /// skill_call.json`): a `Skill` call titled `Load skill`, then the skill in its `_meta` and
+    /// input. The stream and the saved record both keep it as the skill, of kind `skill`.
+    #[test]
+    fn claudes_recorded_skill_load_streams_and_saves_as_its_skill() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/adapter_captures/claude-code/skills/skill_call.json"
+        ))
+        .unwrap();
+        let updates: Vec<SessionUpdate> = fixture["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|frame| serde_json::from_value(frame.get("update")?.clone()).ok())
+            .collect();
+        let mut s = stream();
+        let mut telemetry = nasiko_acp_client::TurnTelemetry::new(
+            "claude-code",
+            "Claude Code",
+            "sess_abc",
+            "turn_9",
+            "load a skill",
+            nasiko_acp_client::CapturePolicy::MetadataOnly,
+            Utc::now(),
+        );
+        let mut sent = Vec::new();
+        for update in &updates {
+            telemetry.observe(update, Utc::now());
+            match update {
+                SessionUpdate::ToolCall(call) => sent.push(json(&s.tool_call(call))),
+                SessionUpdate::ToolCallUpdate(u) => sent.extend(s.tool_update(u).map(|e| json(&e))),
+                _ => {}
+            }
+        }
+        let titles: Vec<&str> = sent.iter().filter_map(|e| e["title"].as_str()).collect();
+        assert_eq!(titles, ["Load skill", "simplify"], "{sent:#?}");
+        let kinds: Vec<&str> = sent
+            .iter()
+            .filter_map(|e| e["tool_kind"].as_str())
+            .collect();
+        assert_eq!(kinds.last(), Some(&"skill"), "{sent:#?}");
+        assert_eq!(sent.last().unwrap()["status"], "completed");
+
+        let saved = telemetry.finish(Utc::now()).unwrap().turn.tool_calls;
+        assert_eq!(
+            (saved[0].name.as_str(), saved[0].kind.as_str()),
+            ("simplify", "skill")
+        );
     }
 }

@@ -123,6 +123,11 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// in. One definition for every provider and for the turn path that opens the session there.
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 
+/// The harness's `HOME` (`<workspace>/home`): its settings, credentials and conversation state. The
+/// harness images set `HOME` to it under [`WORKSPACE_MOUNT`]: a sandbox of one session has it inside
+/// the session's workspace, and a harness agent's sessions share it, beside their folders.
+pub const HARNESS_HOME_DIR: &str = "home";
+
 /// Where a sandbox whose key [has scratch](SandboxKey::has_scratch) keeps what it can regenerate:
 /// package caches and build output, which a harness session's env points here, one directory per
 /// sandbox key (`<HARNESS_SCRATCH_DIR>/<key name>`) so sessions sharing a pod keep apart.

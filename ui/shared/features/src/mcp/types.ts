@@ -39,16 +39,20 @@ export const connectorDtoSchema = z.looseObject({
   updated_at: nullableString,
   oauth_scopes: nullableString,
   oauth_send_resource: z.boolean().nullable().optional(),
+  /** Its URL is on an allowed private network (`MCP_PRIVATE_NETWORKS`): only an admin can add or change it. */
+  private_network: z.boolean().optional(),
 })
 export type ConnectorDto = z.infer<typeof connectorDtoSchema>
 
 /**
- * The list and detail views add `is_owner`, `version`, `tool_count`, `is_connected`, `owner_username` and `official`
- * (a superuser owns it: the platform's own; anything else is community-made).
+ * The list and detail views add `is_owner`, `version`, `tool_count`, `is_connected`, `owner_username`, `official`
+ * (a superuser owns it: the platform's own; anything else is community-made) and `builtin` (the platform's copy of
+ * one of its built-in vendor servers, `oss/mcp-gateway/src/builtin_catalog.rs`).
  */
 const connectorSchema = connectorDtoSchema.extend({
   is_owner: z.boolean(),
   official: z.boolean().optional(),
+  builtin: z.boolean().optional(),
   version: nullableString,
   tool_count: z.number(),
   is_connected: z.boolean(),
@@ -63,12 +67,27 @@ export const connectorListSchema = z.looseObject({
 })
 export type ConnectorList = z.infer<typeof connectorListSchema>
 
+/** `GET /api/mcp/connectors?scope=managed` (Track C): every custom server the caller manages, with its owner. 403 without `manages_all_resources`. */
+export const managedConnectorsSchema = z.looseObject({
+  connectors: z.array(
+    connectorSchema.extend({
+      owner_name: nullableString,
+      can_manage: z.boolean().optional(),
+    }),
+  ),
+})
+export type ManagedConnectors = z.infer<typeof managedConnectorsSchema>
+
 const toolSchema = z.looseObject({ name: z.string(), description: nullableString })
 
 /** `GET /api/mcp/connectors/{id}` (`get_connector_view`): 404 when the caller can't reach it. */
 export const connectorDetailSchema = connectorSchema.extend({
   tools: z.array(toolSchema),
   is_public: z.boolean(),
+  /** May edit, share, delete and read logs (owner, superuser, or a workspace admin on a member's server). Absent on an older server. */
+  can_manage: z.boolean().optional(),
+  /** May change the server's URL (owner or superuser). Absent on an older server: whoever manages it. */
+  can_change_url: z.boolean().optional(),
   has_credential: z.boolean().optional(),
   upload_info: z
     .looseObject({
@@ -113,6 +132,8 @@ export const probeSchema = z.looseObject({
   hint: nullableString,
   supports_dcr: z.boolean().optional(),
   public_client: z.boolean().nullable().optional(),
+  /** The URL is on an allowed private network; a non-admin's probe of one is refused like any disallowed address. */
+  private_network: z.boolean().optional(),
 })
 export type Probe = z.infer<typeof probeSchema>
 
@@ -145,6 +166,8 @@ export const agentConnectorsSchema = z.looseObject({
       description: nullableString,
       logo_url: nullableString,
       enabled: z.boolean(),
+      /** May read its build logs. Absent on an older server. */
+      can_manage: z.boolean().optional(),
     }),
   ),
 })

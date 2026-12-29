@@ -40,8 +40,19 @@ use crate::resolver::{ResolvedConfig, ResolvedEmbeddingConfig};
 use super::dialect::{bedrock_region, bedrock_region_prefix};
 
 /// Bedrock requires `maxTokens` in `inferenceConfig`; used when neither config nor
-/// request sets it.
+/// request sets it. Safe for every model (Nova Pro caps output at 10K).
 const DEFAULT_MAX_TOKENS: i64 = 4096;
+/// Larger fallback for Claude models, which accept it.
+const CLAUDE_DEFAULT_MAX_TOKENS: i64 = 32768;
+
+/// Fallback `maxTokens` for `model` when neither config nor request sets it.
+fn default_max_tokens(model: &str) -> i64 {
+    if model.to_ascii_lowercase().contains("anthropic.claude") {
+        CLAUDE_DEFAULT_MAX_TOKENS
+    } else {
+        DEFAULT_MAX_TOKENS
+    }
+}
 /// Bedrock accepts at most this many cache points in one request, on Claude and Nova alike.
 const MAX_CACHE_POINTS: usize = 4;
 
@@ -85,6 +96,7 @@ impl BedrockConverseProvider {
             status: status.as_u16(),
             message: body,
             retryable: status.as_u16() == 429 || status.is_server_error(),
+            headers: Default::default(),
         }
     }
 }
@@ -263,6 +275,7 @@ impl ProviderClient for BedrockConverseProvider {
             status: 501,
             message: "Bedrock Converse has no embeddings endpoint".to_string(),
             retryable: false,
+            headers: Default::default(),
         })
     }
 
@@ -456,6 +469,7 @@ fn converse_event_stream(
                         status: 400,
                         message: msg,
                         retryable: false,
+                        headers: Default::default(),
                     });
                     return;
                 }
@@ -954,7 +968,7 @@ fn to_converse_request_inner(
     let max_tokens = cfg
         .max_tokens
         .or(req.max_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS);
+        .unwrap_or_else(|| default_max_tokens(&cfg.model));
 
     let mut body = json!({
         "messages": messages,
@@ -1603,6 +1617,20 @@ fn decode_event_stream_frame(buf: &mut BytesMut) -> Option<EventStreamFrame> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn default_max_tokens_by_model() {
+        assert_eq!(
+            default_max_tokens("us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            32768
+        );
+        assert_eq!(
+            default_max_tokens("anthropic.claude-3-haiku-20240307-v1:0"),
+            32768
+        );
+        assert_eq!(default_max_tokens("us.amazon.nova-pro-v1:0"), 4096);
+        assert_eq!(default_max_tokens("some.unknown-model"), 4096);
+    }
+
     /// The request as translated, before the router adds any cache point.
     fn to_converse_request(
         req: &ChatRequest,
@@ -1632,6 +1660,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         }
     }
 

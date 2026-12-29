@@ -1,0 +1,435 @@
+{
+  "model": "gpt-6.1-sol",
+  "stream": true,
+  "input": [
+    {
+      "type": "additional_tools",
+      "id": "at_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "tools": [
+        {
+          "type": "namespace",
+          "name": "functions",
+          "description": "<description>",
+          "tools": [
+            {
+              "type": "custom",
+              "name": "exec",
+              "description": "<description>",
+              "format": {
+                "type": "grammar",
+                "syntax": "lark",
+                "definition": "<definition>"
+              }
+            },
+            {
+              "type": "function",
+              "name": "wait",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "cell_id": {
+                    "type": "string",
+                    "description": "<description>"
+                  },
+                  "max_tokens": {
+                    "type": "number",
+                    "description": "<description>"
+                  },
+                  "terminate": {
+                    "type": "boolean",
+                    "description": "<description>"
+                  },
+                  "yield_time_ms": {
+                    "type": "number",
+                    "description": "<description>"
+                  }
+                },
+                "required": [
+                  "cell_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "request_user_input",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "questions": {
+                    "type": "array",
+                    "description": "<description>",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "header": {
+                          "type": "string",
+                          "description": "<description>"
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "<description>"
+                        },
+                        "options": {
+                          "type": "array",
+                          "description": "<description>",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "description": {
+                                "type": "string",
+                                "description": "<description>"
+                              },
+                              "label": {
+                                "type": "string",
+                                "description": "<description>"
+                              }
+                            },
+                            "required": [
+                              "label",
+                              "description"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "question": {
+                          "type": "string",
+                          "description": "<description>"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "header",
+                        "question",
+                        "options"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "questions"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "request_user_input_async",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "questions": {
+                    "type": "array",
+                    "description": "<description>",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "options": {
+                          "type": "array",
+                          "description": "<description>",
+                          "items": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "title": {
+                          "type": "string",
+                          "description": "<description>"
+                        }
+                      },
+                      "required": [
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "minItems": 1
+                  }
+                },
+                "required": [
+                  "questions"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        },
+        {
+          "type": "namespace",
+          "name": "clock",
+          "description": "<description>",
+          "tools": [
+            {
+              "type": "function",
+              "name": "sleep",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "duration_ms": {
+                    "type": "number",
+                    "description": "<description>"
+                  }
+                },
+                "required": [
+                  "duration_ms"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        },
+        {
+          "type": "namespace",
+          "name": "collaboration",
+          "description": "<description>",
+          "tools": [
+            {
+              "type": "function",
+              "name": "followup_task",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "type": "string",
+                    "description": "<description>",
+                    "encrypted": true
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "<description>"
+                  }
+                },
+                "required": [
+                  "target",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "interrupt_agent",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "description": "<description>"
+                  }
+                },
+                "required": [
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "list_agents",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path_prefix": {
+                    "type": "string",
+                    "description": "<description>"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "send_message",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "type": "string",
+                    "description": "<description>",
+                    "encrypted": true
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "<description>"
+                  }
+                },
+                "required": [
+                  "target",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "spawn_agent",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "fork_turns": {
+                    "type": "string",
+                    "description": "<description>"
+                  },
+                  "message": {
+                    "type": "string",
+                    "description": "<description>",
+                    "encrypted": true
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "<description>"
+                  },
+                  "reasoning_effort": {
+                    "type": "string",
+                    "description": "<description>"
+                  },
+                  "task_name": {
+                    "type": "string",
+                    "description": "<description>"
+                  }
+                },
+                "required": [
+                  "task_name",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "wait_agent",
+              "description": "<description>",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "timeout_ms": {
+                    "type": "number",
+                    "description": "<description>"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<text>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<text>"
+        },
+        {
+          "type": "input_text",
+          "text": "<text>"
+        },
+        {
+          "type": "input_text",
+          "text": "<text>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<text>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<text>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<text>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "say hi"
+        }
+      ]
+    }
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "reasoning": {
+    "effort": "low",
+    "context": "all_turns"
+  },
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "prompt_cache_key": "00000000-0000-0000-0000-000000000000",
+  "text": {
+    "verbosity": "low"
+  },
+  "client_metadata": {
+    "x-codex-installation-id": "00000000-0000-0000-0000-000000000000",
+    "x-codex-window-id": "00000000-0000-0000-0000-000000000000:0",
+    "root_turn_id": "00000000-0000-0000-0000-000000000000",
+    "session_id": "00000000-0000-0000-0000-000000000000",
+    "thread_id": "00000000-0000-0000-0000-000000000000",
+    "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-0000-0000-000000000000\",\"session_id\":\"00000000-0000-0000-0000-000000000000\",\"thread_id\":\"00000000-0000-0000-0000-000000000000\",\"agent_name\":\"/root\",\"turn_id\":\"00000000-0000-0000-0000-000000000000\",\"window_id\":\"00000000-0000-0000-0000-000000000000:0\",\"window_number\":0,\"context_window_id\":\"00000000-0000-0000-0000-000000000000\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"00000000-0000-0000-0000-000000000000\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":true,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797315494031,\"analytics_enabled\":true,\"model\":\"gpt-6.1-sol\",\"reasoning_effort\":\"low\"}",
+    "turn_id": "00000000-0000-0000-0000-000000000000"
+  }
+}

@@ -644,7 +644,7 @@ async fn agents(db: &PgPool, scope: &Scope) -> Result<Vec<AgentRow>, sqlx::Error
              FROM agents a
             WHERE a.deleted_at IS NULL AND NOT a.is_internal AND {access}
             ORDER BY a.created_at"#,
-        access = agent_access_predicate("$1", "$2", "a")
+        access = agent_access_predicate("$1", "$2", "a", scope.manages)
     );
     sqlx::query_as(&sql)
         .bind(scope.listing_user())
@@ -656,11 +656,13 @@ async fn agents(db: &PgPool, scope: &Scope) -> Result<Vec<AgentRow>, sqlx::Error
 /// Every connector for a superuser; otherwise the MCP page's own rule (Composio ∪ owned ∪ granted).
 async fn connectors(db: &PgPool, scope: &Scope) -> Result<Vec<ConnectorRow>, McpError> {
     let rows = if scope.superuser {
-        sqlx::query_as::<_, McpConnector>(
-            "SELECT * FROM mcp_connectors ORDER BY provider_type, name",
-        )
-        .fetch_all(db)
-        .await?
+        let sql = format!(
+            "SELECT * FROM mcp_connectors c WHERE NOT {} ORDER BY c.provider_type, c.name",
+            nasiko_mcp_gateway::repo::SWITCHED_OFF_BUILTIN
+        );
+        sqlx::query_as::<_, McpConnector>(&sql)
+            .fetch_all(db)
+            .await?
     } else {
         nasiko_mcp_gateway::repo::list_accessible_connectors(db, scope.me).await?
     };
@@ -1446,6 +1448,7 @@ mod tests {
             superuser: sees_everyone,
             sees_everyone,
             org_granted: Vec::new(),
+            manages: sees_everyone,
             visible_people: visible,
         }
     }

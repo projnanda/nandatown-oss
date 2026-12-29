@@ -318,6 +318,34 @@ async fn a_start_whose_acquire_fails_leaves_the_opened_session_parked() {
     server.cleanup().await;
 }
 
+/// A start refused for room keeps its reason on the session, and the next start that succeeds
+/// clears it.
+#[tokio::test]
+#[serial]
+async fn a_failed_start_says_why_until_a_later_one_succeeds() {
+    let server = sessions_server().await;
+    let admin = init_admin(&server).await;
+    server
+        .sandbox
+        .fail_next_acquire(RuntimeError::SandboxHostFull("harness agent full".into()));
+    let created = create_session(&server, &admin, "codex").await;
+    let sid = created["session_id"].as_str().unwrap();
+    let start_error = || async {
+        let url = server.url(&format!("/api/sessions/{sid}"));
+        let read = common::as_superuser(server.client.get(url), &admin, "admin");
+        let body: Value = read.send().await.unwrap().json().await.unwrap();
+        body["data"]["last_start_error"].clone()
+    };
+    assert_eq!(start_error().await, "session_limit");
+
+    let url = server.url(&format!("/api/sessions/{sid}/wake"));
+    let woken = common::as_superuser(server.client.post(url), &admin, "admin");
+    assert_eq!(woken.send().await.unwrap().status(), 202);
+    wait_for_start(&server, sid).await;
+    assert_eq!(start_error().await, Value::Null);
+    server.cleanup().await;
+}
+
 /// Without `AGENT_JWT_SECRET` no sandbox credential can be signed, so sessions are not ready: no
 /// harness is listed and opening a session is `503 harness_not_ready`, with nothing written.
 #[tokio::test]
@@ -1419,8 +1447,8 @@ async fn a_turn_closes_only_its_own_unanswered_questions_and_only_once() {
         .await
         .unwrap();
     let turn = TurnQuestions::default();
-    turn.record(unanswered);
-    turn.record(answered);
+    turn.record(unanswered, "root");
+    turn.record(answered, "root");
 
     assert_eq!(turn.close_open(&server.db).await.unwrap(), 1);
     assert_eq!(turn.close_open(&server.db).await.unwrap(), 0, "idempotent");
@@ -1428,6 +1456,41 @@ async fn a_turn_closes_only_its_own_unanswered_questions_and_only_once() {
     assert_eq!(question_status(&server, unanswered).await, "expired");
     assert_eq!(question_status(&server, answered).await, "resolved");
     assert_eq!(question_status(&server, not_this_turns).await, "pending");
+    server.cleanup().await;
+}
+
+/// A turn whose subagents work on after its answer closes the questions of its own session and of
+/// the subagents that finished, and leaves those of the subagents still at work to its background
+/// phase, which closes them when it ends.
+#[tokio::test]
+#[serial]
+async fn a_turn_end_leaves_the_questions_of_subagents_still_at_work_open() {
+    let server = reaper_server().await;
+    let admin = init_admin(&server).await;
+    let (sid, _) = idle_running_session(&server, &admin).await;
+    let roots = insert_open_question(&server, &sid, "1 minute").await;
+    let finished_childs = insert_open_question(&server, &sid, "2 minutes").await;
+    let working_childs = insert_open_question(&server, &sid, "3 minutes").await;
+    let turn = TurnQuestions::default();
+    turn.record(roots, "root");
+    turn.record(finished_childs, "child-done");
+    turn.record(working_childs, "child-working");
+    let carried = std::collections::HashSet::from(["child-working".to_owned()]);
+
+    assert_eq!(
+        turn.close_open_except(&server.db, &carried).await.unwrap(),
+        2
+    );
+    assert_eq!(question_status(&server, roots).await, "expired");
+    assert_eq!(question_status(&server, finished_childs).await, "expired");
+    assert_eq!(question_status(&server, working_childs).await, "pending");
+
+    assert_eq!(
+        turn.close_open(&server.db).await.unwrap(),
+        1,
+        "the phase's end"
+    );
+    assert_eq!(question_status(&server, working_childs).await, "expired");
     server.cleanup().await;
 }
 
@@ -1471,8 +1534,8 @@ async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused(
         }
     };
     let turn = TurnQuestions::default();
-    turn.record(grant("delete_row").await);
-    turn.record(grant("drop_table").await);
+    turn.record(grant("delete_row").await, "root");
+    turn.record(grant("drop_table").await, "root");
     // The gateway used one of them.
     nasiko_hitl::repo::claim_resolved_tool_approval(
         &server.db,
@@ -1614,11 +1677,11 @@ async fn a_manual_suspend_on_a_starting_session_without_a_sandbox_is_busy() {
     server.cleanup().await;
 }
 
-// ─── grace inside the TTL, orphans, revoke before settle ─────────────────────
+// ─── grace after the TTL, orphans, revoke before settle ─────────────────────
 
 #[tokio::test]
 #[serial]
-async fn a_session_idle_for_the_ttl_is_suspended_on_the_first_quiet_sweep() {
+async fn a_session_idle_for_the_ttl_is_suspended_once_seen_quiet_for_the_grace() {
     let server = sessions_server_with(|c| {
         c.coding_agent_idle_ttl_secs = 60;
         c.session_idle_grace_secs = 2;
@@ -1627,11 +1690,13 @@ async fn a_session_idle_for_the_ttl_is_suspended_on_the_first_quiet_sweep() {
     .await;
     let admin = init_admin(&server).await;
     let (sid, handle) = idle_running_session(&server, &admin).await;
+    let mut memory = ReaperMemory::default();
 
-    reap_once(&server.state, &mut ReaperMemory::default())
-        .await
-        .unwrap();
+    reap_once(&server.state, &mut memory).await.unwrap();
+    assert_eq!(row_state(&server, &sid).await.0, "running");
 
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    reap_once(&server.state, &mut memory).await.unwrap();
     assert_eq!(row_state(&server, &sid).await.0, "parked");
     assert_eq!(
         server.sandbox.status(&handle).await.unwrap(),
@@ -2078,6 +2143,40 @@ async fn deleting_a_parked_session_releases_its_sandbox_revokes_its_token_and_re
     server.cleanup().await;
 }
 
+/// A session that asked for an approval deletes like any other; the approval stays, without
+/// its session (`0142_hitl_chat_session_set_null.sql`).
+#[tokio::test]
+#[serial]
+async fn deleting_a_session_with_an_approval_keeps_the_approval_without_the_session() {
+    let server = sessions_server().await;
+    let admin = init_admin(&server).await;
+    let sid = &parked_session(&server, &admin, "codex").await;
+    // What a coding turn's permission prompt writes (`NewHitlRequest::coding_agent`), answered.
+    let approval: Uuid = sqlx::query_scalar(
+        "INSERT INTO hitl_requests (kind, origin, agent_id, owner_user_id, context_id, \
+                                    chat_session_id, tool_name, question, status) \
+         SELECT 'tool_approval', 'coding_agent', agent_id, user_id, session_id, session_id, \
+                'edit', '{}'::jsonb, 'resolved' \
+           FROM chat_sessions WHERE session_id = $1 \
+         RETURNING id",
+    )
+    .bind(sid)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+
+    assert_eq!(delete_as_admin(&server, &admin, sid).await.status(), 204);
+
+    let session: Option<String> =
+        sqlx::query_scalar("SELECT chat_session_id FROM hitl_requests WHERE id = $1")
+            .bind(approval)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(session, None);
+    server.cleanup().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn deleting_during_a_live_lease_is_busy_and_changes_nothing() {
@@ -2176,5 +2275,63 @@ async fn the_changes_diff_is_owner_only_and_needs_a_running_sandbox() {
         own.json::<Value>().await.unwrap()["code"],
         "sandbox_not_running"
     );
+    server.cleanup().await;
+}
+
+// ─── steering a turn another replica runs ────────────────────────────────────
+
+/// A turn on another replica cannot answer the route but through Redis: the refusal it records is
+/// the route's answer, well before the route would stop waiting.
+#[tokio::test]
+#[serial]
+async fn a_steer_another_replicas_turn_refuses_is_answered_with_its_refusal() {
+    use futures::StreamExt;
+    use nasiko_server::sessions::background::{
+        STEER_ANSWER_WAIT, Steer, SteerAnswer, record_steer_refusal, requests_channel,
+    };
+    let server = sessions_server().await;
+    let admin = init_admin(&server).await;
+    let sid = parked_session(&server, &admin, "opencode").await;
+    set_row(
+        &server,
+        &sid,
+        "turn_owner = 'other', active_turn_id = 'task-1', \
+         lease_expires_at = now() + interval '1 minute'",
+    )
+    .await;
+    // The other replica: it hears the steer on the session's channel, and its agent takes none.
+    let redis = server.state.redis.clone();
+    let mut pubsub = redis.client().get_async_pubsub().await.unwrap();
+    pubsub.subscribe(requests_channel(&sid)).await.unwrap();
+    let session = sid.clone();
+    let holder = tokio::spawn(async move {
+        let request: String = pubsub
+            .on_message()
+            .next()
+            .await
+            .unwrap()
+            .get_payload()
+            .unwrap();
+        let steer: Steer = serde_json::from_str(request.strip_prefix("steer:").unwrap()).unwrap();
+        record_steer_refusal(&redis, &session, steer.message_id, SteerAnswer::Unsupported).await;
+    });
+
+    let asked = std::time::Instant::now();
+    let resp = common::as_superuser(
+        server
+            .client
+            .post(server.url(&format!("/api/sessions/{sid}/steer")))
+            .json(&json!({"text": "also this"})),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 409);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "steering_unsupported");
+    assert!(asked.elapsed() < STEER_ANSWER_WAIT / 2);
+    holder.await.unwrap();
     server.cleanup().await;
 }

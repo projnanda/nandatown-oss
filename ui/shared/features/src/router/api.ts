@@ -136,6 +136,20 @@ export function useCustomProviders() {
   })
 }
 
+/**
+ * `GET /api/custom-providers?scope=managed`: every provider the caller manages, for the Providers page's All providers
+ * view (workspace managers only, 403 otherwise). Configs keep the default list: no one routes through a member's provider.
+ */
+export function useManagedCustomProviders(enabled: boolean) {
+  return useQuery({
+    queryKey: [...routerKeys.custom, 'managed'],
+    queryFn: ({ signal }) =>
+      apiData<CustomProvider[]>('/api/custom-providers?scope=managed', { signal }),
+    ...list,
+    enabled,
+  })
+}
+
 /** The provider catalog, shared with TokenOps (same key and type), refetched on focus here. */
 export function useCatalog(enabled = true) {
   return useQuery({ ...providersQuery, enabled, refetchOnWindowFocus: true })
@@ -273,7 +287,7 @@ export function useSaveConfig() {
           }),
     gcTime: 0,
     onSuccess: (_data, v) => {
-      if (v.body.secret_value) productEvent('llm_key_saved', { mode: v.mode })
+      if (v.body.secret_value) productEvent('llm_key_saved', { mode: v.mode, kind: 'config' })
     },
     onSettled: (data, _err, v) => {
       const hadKey = !!v.body.secret_value
@@ -360,6 +374,41 @@ export function useRoutingPlan(agentId: string, onOutcome?: (out: PlanOutcome) =
   })
 }
 
+/**
+ * One config for several agents (`PATCH /api/agents/llm-config`): one write, so every agent changes or none does.
+ * An agent of the viewer's own gets the config attached (which removes its override, like the single-agent attach);
+ * one shared with them gets it as the viewer's own choice. `configId: null` clears both: their agent follows their
+ * default, and their choice for a shared one is dropped.
+ */
+export function useBatchAttach() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      agentIds,
+      configId,
+    }: {
+      agentIds: readonly string[]
+      configId: string | null
+    }) =>
+      apiData<{ agent_ids: string[]; shared_agent_ids: string[]; llm_config_id: string | null }>(
+        '/api/agents/llm-config',
+        {
+          method: 'PATCH',
+          headers: json,
+          body: JSON.stringify({ agent_ids: agentIds, llm_config_id: configId }),
+        },
+      ),
+    onSettled: (_data, _error, { agentIds }) => {
+      // An id is one or the other; the key that isn't its own matches no query.
+      for (const id of agentIds) {
+        void qc.invalidateQueries({ queryKey: routerKeys.agent(id) })
+        void qc.invalidateQueries({ queryKey: routerKeys.mine(id) })
+      }
+      void qc.invalidateQueries({ queryKey: routerKeys.configs })
+    },
+  })
+}
+
 // ─── custom providers (superuser) ───────────────────────────────────────────
 
 /** A custom-provider write changes both the provider list and the catalog it feeds. */
@@ -407,6 +456,10 @@ export function useSaveCustomProvider() {
             body: JSON.stringify(v.body),
           }),
     gcTime: 0,
+    // A custom provider carries its own key: count it like a key saved on a config (the Model providers page).
+    onSuccess: (_data, v) => {
+      if (v.body.api_key) productEvent('llm_key_saved', { mode: v.mode, kind: 'custom_provider' })
+    },
     onSettled: () => afterCustomWrite(qc),
   })
 }

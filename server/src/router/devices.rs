@@ -17,7 +17,7 @@ use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::prelude::*;
 use chrono::{DateTime, Duration, Utc};
@@ -75,6 +75,7 @@ pub fn router(code_limiter: RateLimiter) -> Router<AppState> {
         .route("/devices", get(list_devices))
         .route("/devices/{device_id}", delete(revoke_device))
         .route("/devices/token/refresh", post(refresh_token))
+        .route("/devices/push", put(set_push_address))
 }
 
 /// Alphabet of a pairing code: Crockford base32 minus the letters that read as
@@ -209,6 +210,17 @@ async fn pair_start(State(state): State<AppState>, Json(req): Json<PairStartRequ
         .into_response()
 }
 
+/// How long after its code runs out a pairing that was confirmed in time can still be collected by
+/// the phone. The phone polls every few seconds, so a confirm in the code's last seconds is only
+/// collected after it. Without this the poll threw the pairing away while the web showed the phone
+/// as paired (NAS-2068). The token is still handed out once.
+const CONFIRMED_PAIRING_GRACE_SECS: i64 = 120;
+
+/// The columns of [`PairingRow`], in one place: every query that reads one selects exactly these.
+/// `sqlx` matches columns to fields only when the query runs, so a field added to the struct but
+/// missing from one `SELECT` fails that query at runtime, not at compile time.
+const PAIRING_COLS: &str = "id, device_draft, confirmed_user, device_id, expires_at, previewed_at";
+
 #[derive(sqlx::FromRow)]
 struct PairingRow {
     id: Uuid,
@@ -216,13 +228,13 @@ struct PairingRow {
     confirmed_user: Option<Uuid>,
     device_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
+    previewed_at: Option<DateTime<Utc>>,
 }
 
 async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) -> Response {
-    let row: Option<PairingRow> = match sqlx::query_as(
-        "SELECT id, device_draft, confirmed_user, device_id, expires_at
-           FROM device_pairings WHERE id = $1",
-    )
+    let row: Option<PairingRow> = match sqlx::query_as(&format!(
+        "SELECT {PAIRING_COLS} FROM device_pairings WHERE id = $1"
+    ))
     .bind(pairing_id)
     .fetch_optional(&state.db)
     .await
@@ -233,7 +245,15 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
     let Some(row) = row else {
         return (StatusCode::NOT_FOUND, "no such pairing").into_response();
     };
-    if row.expires_at < Utc::now() {
+    // Confirmed in time: the phone may still collect it for a short while. Unconfirmed: it ends
+    // with its code, as before.
+    let confirmed = row.confirmed_user.is_some() && row.device_id.is_some();
+    let collect_by = if confirmed {
+        row.expires_at + Duration::seconds(CONFIRMED_PAIRING_GRACE_SECS)
+    } else {
+        row.expires_at
+    };
+    if collect_by < Utc::now() {
         let _ = sqlx::query("DELETE FROM device_pairings WHERE id = $1")
             .bind(row.id)
             .execute(&state.db)
@@ -241,7 +261,10 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
         return (StatusCode::GONE, "pairing expired").into_response();
     }
     let (Some(user_id), Some(device_id)) = (row.confirmed_user, row.device_id) else {
-        return Json(json!({ "status": "pending" })).into_response();
+        // `previewed`: a signed-in session has looked the code up, so the phone can say it was
+        // found and is waiting for the confirm there.
+        return Json(json!({ "status": "pending", "previewed": row.previewed_at.is_some() }))
+            .into_response();
     };
 
     let identity = match state.auth.lookup_user(&user_id.to_string()).await {
@@ -285,8 +308,22 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
         "user": { "sub": identity.user_id, "username": identity.username },
         "token": token,
         "expires_in": ttl_secs,
+        "dashboard_origin": dashboard_origin(&state.config.app_base_url),
     }))
     .into_response()
+}
+
+/// Where a person opens the web app, for the phone's "open on desktop" links: the origin of
+/// `APP_BASE_URL` when it is set. On a cloud workspace that is the dashboard (the BFF), not the
+/// workspace API the phone talks to; a self-hosted server leaves it unset and the phone links to
+/// the server it paired with.
+fn dashboard_origin(app_base_url: &str) -> Option<String> {
+    let (scheme, rest) = app_base_url.trim().split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
 #[derive(Deserialize)]
@@ -339,6 +376,18 @@ async fn pair_preview(
         Ok(d) => d,
         Err(e) => return internal_error("pair_preview: draft", e),
     };
+    // The waiting phone shows that its code was found. The first look is kept; a failure to note
+    // it only costs the phone that line, so the preview still answers.
+    if let Err(e) = sqlx::query(
+        "UPDATE device_pairings SET previewed_at = COALESCE(previewed_at, now()) \
+          WHERE code_hash = $1",
+    )
+    .bind(code_hash(&req.code))
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(error = %e, "pair_preview: could not note the preview");
+    }
     // Everything about the phone here is the phone's own claim; `requested_at`
     // is the one fact the server adds, so a person can tell a code they just
     // asked for from one somebody sent them.
@@ -370,16 +419,30 @@ const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
 /// entered from a dashboard is as old as the sign-in there. A session with no
 /// readable sign-in time is not recent.
 fn signed_in_recently(state: &AppState, signed_in_at: Option<SessionSignedInAt>) -> bool {
+    pairing_window_secs(state, signed_in_at) != Some(0)
+}
+
+/// How many more seconds this session may confirm a pairing before it must sign in again: `Some(0)`
+/// when it already must, `None` when the age is not checked (`DEVICE_PAIRING_MAX_SESSION_AGE_SECS`
+/// = 0). A session with no readable sign-in time has none left.
+fn pairing_window_secs(state: &AppState, signed_in_at: Option<SessionSignedInAt>) -> Option<u64> {
     let max_age = state.config.device_pairing_max_session_age_secs;
     if max_age == 0 {
-        return true;
+        return None;
     }
     let Some(SessionSignedInAt(signed_in_at)) = signed_in_at else {
-        return false;
+        return Some(0);
     };
     let now = Utc::now().timestamp().max(0) as u64;
     // A sign-in dated in the future (a signer's fast clock) counts as just made.
-    now.saturating_sub(signed_in_at) <= max_age
+    let age = now.saturating_sub(signed_in_at);
+    // The last second of the window still counts, as `age <= max_age` did: a window that ends this
+    // second reports 1, never 0.
+    Some(if age <= max_age {
+        (max_age - age).max(1)
+    } else {
+        0
+    })
 }
 
 fn recent_sign_in_required(state: &AppState) -> Response {
@@ -428,10 +491,9 @@ async fn pair_confirm(
         Ok(tx) => tx,
         Err(e) => return internal_error("pair_confirm: begin", e),
     };
-    let row: Option<PairingRow> = match sqlx::query_as(
-        "SELECT id, device_draft, confirmed_user, device_id, expires_at
-           FROM device_pairings WHERE code_hash = $1 FOR UPDATE",
-    )
+    let row: Option<PairingRow> = match sqlx::query_as(&format!(
+        "SELECT {PAIRING_COLS} FROM device_pairings WHERE code_hash = $1 FOR UPDATE"
+    ))
     .bind(code_hash(&req.code))
     .fetch_optional(&mut *tx)
     .await
@@ -522,7 +584,15 @@ struct DeviceView {
     revoked_at: Option<DateTime<Utc>>,
 }
 
-async fn list_devices(State(state): State<AppState>, claims: Claims) -> Response {
+/// The caller's devices, and whether this session may pair one now. The page asks before the person
+/// types a code (`pairing.sign_in_required`), and `pairing.expires_in` says when it will have to ask:
+/// it shows "sign in again" up front instead of after a code. `pair/preview` and `pair/confirm` still
+/// check on their own. A phone's own session never pairs another, so it gets no `pairing`.
+async fn list_devices(
+    State(state): State<AppState>,
+    claims: Claims,
+    signed_in_at: Option<Extension<SessionSignedInAt>>,
+) -> Response {
     let user_id = match claims.user_uuid() {
         Ok(u) => u,
         Err(e) => return e.into_response(),
@@ -538,7 +608,16 @@ async fn list_devices(State(state): State<AppState>, claims: Claims) -> Response
         Ok(r) => r,
         Err(e) => return internal_error("list_devices", e),
     };
-    Json(json!({ "data": rows, "this_device": claims.device_id })).into_response()
+    let pairing = claims.device_id.is_none().then(|| {
+        let window = pairing_window_secs(&state, signed_in_at.map(|e| e.0));
+        json!({
+            "sign_in_required": window == Some(0),
+            "expires_in": window.filter(|&secs| secs > 0),
+            "max_age_secs": state.config.device_pairing_max_session_age_secs,
+        })
+    });
+    Json(json!({ "data": rows, "this_device": claims.device_id, "pairing": pairing }))
+        .into_response()
 }
 
 /// The owner revokes their own device; a user manager may revoke anyone's.
@@ -580,7 +659,9 @@ async fn revoke_device(
 /// needs no token enumeration to be complete.
 async fn revoke(state: &AppState, device_id: Uuid, by: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE user_devices SET revoked_at = now(), revoked_by = $2
+        "UPDATE user_devices
+            SET revoked_at = now(), revoked_by = $2,
+                push_token = NULL, push_service = NULL, push_token_updated_at = now()
           WHERE id = $1 AND revoked_at IS NULL",
     )
     .bind(device_id)
@@ -682,6 +763,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_dashboard_origin_is_app_base_urls_origin_or_nothing() {
+        assert_eq!(
+            dashboard_origin("https://beta.nasiko.com/app?x=1"),
+            Some("https://beta.nasiko.com".to_owned())
+        );
+        assert_eq!(
+            dashboard_origin("http://localhost:5173"),
+            Some("http://localhost:5173".to_owned())
+        );
+        assert_eq!(dashboard_origin(""), None);
+        assert_eq!(dashboard_origin("beta.nasiko.com"), None);
+        assert_eq!(dashboard_origin("javascript://x"), None);
+        assert_eq!(dashboard_origin("https:///app"), None);
+    }
+
+    #[test]
     fn pairing_codes_use_only_the_unambiguous_alphabet() {
         for _ in 0..200 {
             let code = new_pairing_code();
@@ -694,5 +791,69 @@ mod tests {
     fn code_hash_ignores_case_and_separators() {
         assert_eq!(code_hash("ab-cd ef"), code_hash("ABCDEF"));
         assert_ne!(code_hash("ABCDEF"), code_hash("ABCDEG"));
+    }
+}
+
+/// Longest push address a phone may register. APNs device tokens are 64 hex characters and FCM
+/// registration tokens a few hundred; anything near this is not one.
+const MAX_PUSH_TOKEN_LEN: usize = 4096;
+
+#[derive(Deserialize)]
+struct PushAddress {
+    /// The address the phone's push service gave it; `null` stops pushes to this phone.
+    token: Option<String>,
+    /// `apns` (a TestFlight or App Store build), `apns_sandbox` (an Xcode debug build) or `fcm`.
+    service: Option<String>,
+}
+
+/// `PUT /api/devices/push`: where to push this phone. Only its own device-bound session may set
+/// it, so a browser session cannot point another phone's notifications elsewhere.
+async fn set_push_address(
+    State(state): State<AppState>,
+    claims: Claims,
+    Json(req): Json<PushAddress>,
+) -> Response {
+    let Some(device_id) = claims.device_id else {
+        return (
+            StatusCode::FORBIDDEN,
+            "only a paired phone sets its push address",
+        )
+            .into_response();
+    };
+    let user_id = match claims.user_uuid() {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let (token, service) = match (req.token.as_deref().map(str::trim), req.service.as_deref()) {
+        (None, _) | (Some(""), _) => (None, None),
+        (Some(token), Some(service @ ("apns" | "apns_sandbox" | "fcm"))) => {
+            if token.len() > MAX_PUSH_TOKEN_LEN || !token.chars().all(|c| c.is_ascii_graphic()) {
+                return (StatusCode::BAD_REQUEST, "not a push token").into_response();
+            }
+            (Some(token.to_owned()), Some(service))
+        }
+        (Some(_), _) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "service must be apns, apns_sandbox or fcm",
+            )
+                .into_response();
+        }
+    };
+    match sqlx::query(
+        "UPDATE user_devices
+            SET push_token = $3, push_service = $4, push_token_updated_at = now()
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .bind(token.as_deref())
+    .bind(service)
+    .execute(&state.db)
+    .await
+    {
+        Ok(done) if done.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => (StatusCode::UNAUTHORIZED, "device revoked").into_response(),
+        Err(e) => internal_error("push address", e),
     }
 }

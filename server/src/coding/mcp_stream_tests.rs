@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::SessionUpdate;
+use agent_client_protocol::v1::schema::SessionUpdate;
 use async_trait::async_trait;
 use nasiko_types::mcp_class::ToolHints;
 use serde_json::json;
@@ -125,6 +125,7 @@ fn ids(catalog: Option<&Arc<Catalog>>) -> StreamIds {
         context_id: "c1".into(),
         agent: "claude-code".into(),
         files: None,
+        roots: Default::default(),
         approvals: None,
         mcp: catalog.cloned().map(|c| c as Arc<dyn McpCatalog>),
     }
@@ -363,7 +364,7 @@ async fn an_approval_card_whose_facts_are_already_in_is_not_held() {
 async fn a_card_for_a_call_that_is_not_an_mcp_tool_is_never_held_by_the_catalog() {
     let catalog = Catalog::new(Reply::Never);
     let ordinary = update(SessionUpdate::ToolCall(
-        agent_client_protocol::schema::v1::ToolCall::new("t1", "Bash")
+        agent_client_protocol::v1::schema::ToolCall::new("t1", "Bash")
             .raw_input(json!({"command": "ls"})),
     ));
     let sent = run(

@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use chrono::{DateTime, Utc};
@@ -31,6 +31,8 @@ use nasiko_types::{
     CodingAgentToolCall, CodingAgentToolCallStatus, CodingAgentTurn, coding_agent_event_id,
     coding_agent_session_id,
 };
+
+use crate::skill::{SKILL_KIND, skill_loaded};
 
 /// Failure building a telemetry event.
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +74,9 @@ struct ToolAcc {
     output: Option<serde_json::Value>,
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
+    /// The skill the call loads, once a frame named it ([`skill_loaded`]): the call is kept under
+    /// that name, of kind `skill`.
+    skill: Option<String>,
 }
 
 impl TurnTelemetry {
@@ -125,10 +130,14 @@ impl TurnTelemetry {
         let name = tc.name.clone().unwrap_or_else(|| tc.title.clone());
         let status = map_status(tc.status);
         let ended = is_terminal(status).then_some(at);
+        let skill = skill_loaded(tc.meta.as_ref(), tc.name.as_deref(), tc.raw_input.as_ref());
         match self.tool_index.get(&id).copied() {
             Some(idx) => {
                 let t = &mut self.tools[idx];
                 t.name = name;
+                if skill.is_some() {
+                    t.skill = skill;
+                }
                 t.kind = kind_str(tc.kind).to_owned();
                 t.status = status;
                 if tc.raw_input.is_some() {
@@ -152,6 +161,7 @@ impl TurnTelemetry {
                     output: tc.raw_output.clone(),
                     started_at: at,
                     ended_at: ended,
+                    skill,
                 });
             }
         }
@@ -180,6 +190,7 @@ impl TurnTelemetry {
                     output: f.raw_output.clone(),
                     started_at: at,
                     ended_at: None,
+                    skill: None,
                 });
                 self.tools.len() - 1
             }
@@ -202,6 +213,13 @@ impl TurnTelemetry {
         }
         if f.raw_output.is_some() {
             t.output = f.raw_output.clone();
+        }
+        if let Some(skill) = skill_loaded(
+            tcu.meta.as_ref(),
+            f.name.as_deref().or(Some(t.name.as_str())),
+            t.arguments.as_ref(),
+        ) {
+            t.skill = Some(skill);
         }
     }
 
@@ -226,8 +244,12 @@ impl TurnTelemetry {
             .iter()
             .map(|t| CodingAgentToolCall {
                 id: t.id.clone(),
-                name: t.name.clone(),
-                kind: t.kind.clone(),
+                name: t.skill.clone().unwrap_or_else(|| t.name.clone()),
+                kind: if t.skill.is_some() {
+                    SKILL_KIND.to_owned()
+                } else {
+                    t.kind.clone()
+                },
                 // No LLM call to attribute to (llm_calls is empty), so tools are
                 // associated at turn granularity and carry no model_call_id.
                 model_call_id: None,
@@ -367,7 +389,7 @@ fn truncate_half(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{ContentChunk, TextContent, ToolCallUpdateFields};
+    use agent_client_protocol::v1::schema::{ContentChunk, TextContent, ToolCallUpdateFields};
 
     fn text_chunk(text: &str) -> SessionUpdate {
         SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
@@ -496,6 +518,23 @@ mod tests {
             event.turn.tool_calls[0].status,
             CodingAgentToolCallStatus::Failed
         );
+    }
+
+    #[test]
+    fn a_skill_named_past_the_name_limit_is_kept_as_the_tools_own_and_the_turn_with_it() {
+        let t0 = Utc::now();
+        let mut turn = seed();
+        let call: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "skill-1", "title": "Skill", "name": "Skill",
+            "kind": "other", "status": "completed",
+            "rawInput": { "skill": "x".repeat(nasiko_types::coding_agent::CODING_AGENT_NAME_MAX_BYTES + 1) }
+        }))
+        .unwrap();
+        turn.observe(&call, t0);
+        let event = turn.finish(Utc::now()).expect("the turn is kept");
+        let kept = &event.turn.tool_calls[0];
+        assert_eq!(kept.name, "Skill");
+        assert_eq!(kept.kind, "skill");
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub(crate) fn declined_message(error: &RuntimeError) -> Option<String> {
 const ANSWER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Where an agent at `agent_url` serves its card: the current well-known name, then the older one.
-fn agent_card_urls(agent_url: &str) -> [String; 2] {
+pub(crate) fn agent_card_urls(agent_url: &str) -> [String; 2] {
     let base = agent_url.trim_end_matches('/');
     [
         format!("{base}/.well-known/agent-card.json"),
@@ -197,7 +197,35 @@ async fn embed_updated_agent(
     };
 
     let result = match (saved_key, backend) {
-        (Some(key), _) => {
+        // The owner's own key, behind the same embedding fallback as platform calls.
+        (Some(key), Some(backend)) => {
+            let direct_model: String =
+                nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
+            let direct: nasiko_orchestrator::llm_backend::SharedLlmBackend = std::sync::Arc::new(
+                nasiko_orchestrator::direct_backend::DirectOpenAiBackend::new(
+                    reqwest::Client::new(),
+                    key,
+                    base_url,
+                ),
+            );
+            let routed = nasiko_orchestrator::vector_store::RoutedEmbedder {
+                backend: backend.wrap_embeddings(direct),
+                call: nasiko_orchestrator::llm_backend::LlmCallContext {
+                    user_id: owner_id,
+                    component: nasiko_orchestrator::llm_backend::PlatformComponent::AgentEmbedding
+                        .to_string(),
+                    session_id: None,
+                },
+            };
+            nasiko_orchestrator::vector_store::embed_and_store_agent_routed(
+                db,
+                &agent,
+                &routed,
+                &direct_model,
+            )
+            .await
+        }
+        (Some(key), None) => {
             let direct_model: String =
                 nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
             nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &direct_model)
@@ -307,7 +335,8 @@ pub(crate) async fn ensure_deployment_tracked(
 /// How long a card fetch waits for a freshly deployed agent to become reachable. A bulk
 /// deploy queues an agent's pod behind thousands of others on Kubernetes: at 15,000 agents
 /// the last pods started over an hour after their deploy was accepted.
-const CARD_ROUTABLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+pub(crate) const CARD_ROUTABLE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(2 * 60 * 60);
 
 /// Retry wrapper around [`fetch_and_apply_agent_card`] for freshly deployed
 /// containers that need a few seconds to become healthy. With no `agent_url` (an agent
@@ -336,14 +365,71 @@ pub(crate) async fn fetch_agent_card_with_retry(
     } else {
         agent_url
     };
-    for attempt in 1..=30u32 {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // A fixed handful of tries gave up on agents that start slowly (a large Python image takes
+    // well over a minute to listen), leaving the previous version's card stored; back off up to
+    // `CARD_FETCH_WAIT` instead.
+    let deadline = tokio::time::Instant::now() + CARD_FETCH_WAIT;
+    let mut pause = CARD_FETCH_FIRST_PAUSE;
+    let mut attempt = 0u32;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(pause).await;
+        attempt += 1;
         if fetch_and_apply_agent_card(&db, &http, Some(&backend), agent_id, &agent_url).await {
             return;
         }
         tracing::debug!(%agent_id, attempt, "agent card fetch attempt failed");
+        pause = (pause * 2).min(CARD_FETCH_MAX_PAUSE);
     }
-    tracing::warn!(%agent_id, url = %agent_url, "agent card fetch: giving up after retries");
+    tracing::warn!(%agent_id, url = %agent_url, attempt, "agent card fetch: giving up after retries");
+}
+
+/// How long a deploy keeps trying to read a reachable agent's card.
+const CARD_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The pause before the first card read; it doubles after each miss, up to
+/// [`CARD_FETCH_MAX_PAUSE`].
+const CARD_FETCH_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest pause between card reads.
+const CARD_FETCH_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Card reads a refresh tries before giving up: the agent is already up when it asks for one.
+const CARD_REFRESH_ATTEMPTS: u32 = 5;
+/// The pause between a refresh's card reads.
+const CARD_REFRESH_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Re-reads the card `agent_id` serves now and stores it. Called when the agent's own new process
+/// registers its task store: the deploy-time fetch ([`fetch_agent_card_with_retry`]) can miss a
+/// slow start or read the previous version's pod mid-rollout, and keeps the old card when it
+/// does, which leaves durable recovery off for an agent whose current card opts in. The agent is
+/// reached the way the agent proxy reaches it: the runtime's live address, else the stored URL.
+pub(crate) async fn refresh_agent_card(state: crate::state::AppState, agent_id: Uuid) {
+    let container_id = nasiko_runtime::ContainerId::from_uuid(agent_id);
+    let url = match state.runtime.endpoint(&container_id).await {
+        Ok(url) if !url.is_empty() => url,
+        _ => {
+            let stored: Option<Option<String>> =
+                sqlx::query_scalar("SELECT url FROM agents WHERE id = $1")
+                    .bind(agent_id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .unwrap_or_default();
+            match stored.flatten().filter(|url| !url.is_empty()) {
+                Some(url) => url,
+                None => {
+                    tracing::warn!(%agent_id, "agent card refresh: the agent has no address");
+                    return;
+                }
+            }
+        }
+    };
+    for attempt in 1..=CARD_REFRESH_ATTEMPTS {
+        let backend = Some(&state.llm_backend);
+        if fetch_and_apply_agent_card(&state.db, &state.http_client, backend, agent_id, &url).await
+        {
+            tracing::info!(%agent_id, attempt, "agent card refreshed from the running agent");
+            return;
+        }
+        tokio::time::sleep(CARD_REFRESH_PAUSE).await;
+    }
+    tracing::warn!(%agent_id, %url, "agent card refresh: the agent's card could not be read");
 }
 
 /// On failure of a first-time deploy (no prior successful `agent_builds`), delete
@@ -506,6 +592,9 @@ const BUILD_LOG_TAIL_BYTES: usize = 8 * 1024;
 /// so a deploy failure is not hidden behind a successful build's last lines. The build row alone is
 /// not enough: a failed first upload removes the agent it created, and its build rows with it,
 /// while the upload row stays.
+///
+/// Also keeps why it failed, as a [`super::failure::FailureCode`] (`metadata.failure_code`):
+/// `declined` is set when the runtime declined the deploy.
 pub(crate) async fn record_failed_build_output(
     db: &sqlx::PgPool,
     storage: &dyn nasiko_runtime::BlobStore,
@@ -513,6 +602,7 @@ pub(crate) async fn record_failed_build_output(
     upload_id: &str,
     build_logs: &str,
     error: &str,
+    declined: bool,
 ) {
     let built = !build_logs.trim().is_empty();
     store_build_logs(
@@ -528,21 +618,24 @@ pub(crate) async fn record_failed_build_output(
         error.to_owned()
     };
     let tail = log_tail(&output);
-    if tail.is_empty() {
-        return;
-    }
+    let code = super::failure::classify(error, build_logs, declined);
+    // An empty tail isn't kept (`build_log_tail` stays absent); the code always is.
     if let Err(e) = sqlx::query(
         "UPDATE upload_status \
-            SET metadata = jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) \
+            SET metadata = CASE WHEN $2 = '' THEN metadata \
+                                ELSE jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) END \
+                           || jsonb_build_object('failure_code', $3::text) \
           WHERE upload_id = $1",
     )
     .bind(upload_id)
     .bind(tail)
+    .bind(code.as_str())
     .execute(db)
     .await
     {
         tracing::warn!(%e, upload_id, "failed to keep the build output's tail on the upload");
     }
+    tracing::info!(upload_id, failure_code = code.as_str(), "deploy failed");
 }
 
 /// The last [`BUILD_LOG_TAIL_LINES`] lines of `output`, at most [`BUILD_LOG_TAIL_BYTES`] of them
@@ -569,13 +662,25 @@ pub(crate) async fn set_upload_status(
     agent_id: Option<Uuid>,
     error: Option<&str>,
 ) {
+    // A failure keeps why (`metadata.failure_code`): the code `record_failed_build_output` set from
+    // the build's output when it ran first, otherwise one read from `error` alone (a check that
+    // failed before any build). Any other status clears it, so a retried upload doesn't keep it.
+    let failure_code = (status == "failed")
+        .then(|| super::failure::classify(error.unwrap_or_default(), "", false).as_str());
     if let Err(e) = sqlx::query(
-        "INSERT INTO upload_status (upload_id, agent_name, owner_id, status, agent_id, error_message)
-         VALUES ($1, $2, $3, $4::upload_pipeline_status, $5, $6)
+        "INSERT INTO upload_status (upload_id, agent_name, owner_id, status, agent_id, error_message, metadata)
+         VALUES ($1, $2, $3, $4::upload_pipeline_status, $5, $6,
+                 CASE WHEN $7::text IS NULL THEN '{}'::jsonb
+                      ELSE jsonb_build_object('failure_code', $7::text) END)
          ON CONFLICT (upload_id) DO UPDATE
            SET status = EXCLUDED.status,
                agent_id = COALESCE(EXCLUDED.agent_id, upload_status.agent_id),
-               error_message = EXCLUDED.error_message",
+               error_message = EXCLUDED.error_message,
+               metadata = CASE
+                 WHEN $7::text IS NULL THEN upload_status.metadata - 'failure_code'
+                 WHEN upload_status.metadata ? 'failure_code' THEN upload_status.metadata
+                 ELSE upload_status.metadata || jsonb_build_object('failure_code', $7::text)
+               END",
     )
     .bind(upload_id)
     .bind(agent_name)
@@ -583,6 +688,7 @@ pub(crate) async fn set_upload_status(
     .bind(status)
     .bind(agent_id)
     .bind(error)
+    .bind(failure_code)
     .execute(db)
     .await
     {

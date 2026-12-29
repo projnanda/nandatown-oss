@@ -5,9 +5,12 @@ use dashmap::DashMap;
 use reqwest::Client;
 use serde::Deserialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::error::RouterError;
-use crate::llm_backend::{LlmCallContext, SharedLlmBackend};
+use crate::llm_backend::{
+    EmbedFailure, EmbedFailureKind, EmbedRole, LlmCallContext, SearchEmbeddings, SharedLlmBackend,
+};
 use crate::types::AgentCard;
 
 /// In-process router route for embeddings: backend plus who the call is billed to.
@@ -56,6 +59,20 @@ pub struct CachedTextEmbedding {
 /// previous turn.
 pub type TextEmbeddingCache = Arc<DashMap<i64, CachedTextEmbedding>>;
 
+/// The shortlist floor for full-size provider vectors: when the best agent scores below it, no
+/// agent counts as a match and every agent goes to the routing model.
+pub const DEFAULT_SCORE_FLOOR: f32 = 0.2;
+
+/// Agents' index vectors by (agent id, the content hash its stored vector was saved under, the
+/// search space): a stored vector shrunk into a smaller space once, then reused by every later
+/// store build until the agent's card or stored vector changes (its content hash) or the space
+/// does. The routing engine keeps one across requests.
+pub type IndexVectorCache = Arc<DashMap<(Uuid, i64, String), Vec<f32>>>;
+
+/// Index vectors an [`IndexVectorCache`] keeps at most; past it the cache starts over. 384 numbers
+/// each, so about 30 MB at the limit.
+const MAX_CACHED_INDEX_VECTORS: usize = 20_000;
+
 const EMBEDDING_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// `TextEmbeddingCache` key: hash of the resolved `provider/model` and the text.
@@ -89,42 +106,81 @@ pub async fn embed_and_store_agent(
     Ok(embedding)
 }
 
-/// [`embed_and_store_agent`] through the in-process LLM router.
+/// [`embed_and_store_agent`] through the in-process LLM router. Returns the stored vector: the
+/// provider's, or, while the provider is down, a local vector the backend lifted to its width.
 pub async fn embed_and_store_agent_routed(
     pool: &PgPool,
     agent: &AgentCard,
     routed: &RoutedEmbedder,
     model: &str,
 ) -> Result<Vec<f32>, RouterError> {
+    embed_and_store_agent_routed_tagged(pool, agent, routed, model)
+        .await
+        .map(|(_, embedding)| embedding)
+}
+
+/// [`embed_and_store_agent_routed`], with the identity the vector was stored under.
+async fn embed_and_store_agent_routed_tagged(
+    pool: &PgPool,
+    agent: &AgentCard,
+    routed: &RoutedEmbedder,
+    model: &str,
+) -> Result<(String, Vec<f32>), RouterError> {
     let prompt = agent_prompt(agent);
-    let embedding: Vec<f32> = routed_embed(routed, model, std::slice::from_ref(&prompt))
-        .await?
+    let stored = routed
+        .backend
+        .embed_for_storage(&routed.call, model, std::slice::from_ref(&prompt))
+        .await
+        .map_err(|e| RouterError::Embedding(format!("router embeddings failed: {e}")))?;
+    let embedding: Vec<f32> = exactly(stored.vectors, 1)?
         .into_iter()
         .next()
         .ok_or_else(|| RouterError::Embedding("empty embedding response".into()))?;
-    let identity: String = routed.backend.embedding_identity(model);
-    persist_agent_embedding(pool, agent, &identity, &prompt, &embedding).await;
-    Ok(embedding)
+    persist_agent_embedding(pool, agent, &stored.identity, &prompt, &embedding).await;
+    Ok((stored.identity, embedding))
 }
 
-async fn routed_embed(
+/// Vectors to search with, through the router: in the backend's search space.
+async fn routed_search(
     routed: &RoutedEmbedder,
     model: &str,
     texts: &[String],
-) -> Result<Vec<Vec<f32>>, RouterError> {
-    let out: Vec<Vec<f32>> = routed
+    role: EmbedRole,
+) -> Result<SearchEmbeddings, RouterError> {
+    let mut found = routed
         .backend
-        .embed(&routed.call, model, texts)
+        .embed_for_search(&routed.call, model, texts, role)
         .await
         .map_err(|e| RouterError::Embedding(format!("router embeddings failed: {e}")))?;
-    if out.len() != texts.len() {
-        return Err(RouterError::Embedding(format!(
-            "expected {} embeddings, got {}",
-            texts.len(),
-            out.len()
-        )));
+    found.vectors = exactly(found.vectors, texts.len())?;
+    Ok(found)
+}
+
+/// Earlier messages to compare with a question, through the router as one batch: a slow batch is
+/// not taken for the provider being down for questions.
+async fn routed_history_search(
+    routed: &RoutedEmbedder,
+    model: &str,
+    texts: &[String],
+) -> Result<SearchEmbeddings, RouterError> {
+    let mut found = routed
+        .backend
+        .embed_history_for_search(&routed.call, model, texts)
+        .await
+        .map_err(|e| RouterError::Embedding(format!("router embeddings failed: {e}")))?;
+    found.vectors = exactly(found.vectors, texts.len())?;
+    Ok(found)
+}
+
+fn exactly(vectors: Vec<Vec<f32>>, expected: usize) -> Result<Vec<Vec<f32>>, RouterError> {
+    if vectors.len() == expected {
+        Ok(vectors)
+    } else {
+        Err(RouterError::Embedding(format!(
+            "expected {expected} embeddings, got {}",
+            vectors.len()
+        )))
     }
-    Ok(out)
 }
 
 async fn persist_agent_embedding(
@@ -191,7 +247,7 @@ impl VectorStore {
         model: String,
         pool: &PgPool,
     ) -> Self {
-        Self::build_with(agents, api_key, base_url, model, None, pool).await
+        Self::build_with(agents, api_key, base_url, model, None, None, pool).await
     }
 
     /// [`Self::build`] with embeddings served by the in-process router.
@@ -207,6 +263,28 @@ impl VectorStore {
             String::new(),
             model,
             Some(routed),
+            None,
+            pool,
+        )
+        .await
+    }
+
+    /// [`Self::build_routed`], reusing the index vectors in `cache` and adding the ones it makes,
+    /// so an agent's stored vector is shrunk once rather than on every build.
+    pub async fn build_routed_cached(
+        agents: Vec<AgentCard>,
+        routed: RoutedEmbedder,
+        model: String,
+        cache: IndexVectorCache,
+        pool: &PgPool,
+    ) -> Self {
+        Self::build_with(
+            agents,
+            String::new(),
+            String::new(),
+            model,
+            Some(routed),
+            Some(cache),
             pool,
         )
         .await
@@ -218,6 +296,7 @@ impl VectorStore {
         base_url: String,
         model: String,
         routed: Option<RoutedEmbedder>,
+        cache: Option<IndexVectorCache>,
         pool: &PgPool,
     ) -> Self {
         let can_embed: bool = match &routed {
@@ -228,11 +307,12 @@ impl VectorStore {
             tracing::debug!("No embeddings backend configured — Stage 1 (vector store) disabled");
             return Self::disabled_from(agents);
         }
-        // Hash with the provider/model that actually serves the vector, matching
-        // what `persist_agent_embedding` stores, so a provider switch re-embeds.
-        let identity: String = match &routed {
-            Some(r) => r.backend.embedding_identity(&model),
-            None => model.clone(),
+        // Hash with the identities a current vector may be stored under, matching what
+        // `persist_agent_embedding` stores, so a provider switch re-embeds. Through the router
+        // that's the provider's, plus the one a vector made while it was down is stored under.
+        let identities: Vec<String> = match &routed {
+            Some(r) => r.backend.stored_identities(&model),
+            None => vec![model.clone()],
         };
 
         let mut embedded = Vec::with_capacity(agents.len());
@@ -240,15 +320,30 @@ impl VectorStore {
         let mut stored_misses = 0usize;
 
         for agent in &agents {
-            let content_hash = agent_content_hash(&agent_prompt(agent), &identity);
-
-            if let (Some(emb), Some(stored_hash)) = (&agent.embedding, agent.embedding_content_hash)
-                && stored_hash == content_hash
-            {
+            let prompt = agent_prompt(agent);
+            let stored = match (&agent.embedding, agent.embedding_content_hash) {
+                (Some(emb), Some(stored_hash)) => identities
+                    .iter()
+                    .find(|identity| agent_content_hash(&prompt, identity) == stored_hash)
+                    .map(|identity| (identity, stored_hash, emb.clone())),
+                _ => None,
+            };
+            let current = match stored {
+                Some((identity, stored_hash, emb)) => {
+                    let indexed = IndexedAgent {
+                        agent_id: agent.id,
+                        content_hash: stored_hash,
+                        identity,
+                    };
+                    index_vector(&routed, cache.as_ref(), &model, indexed, emb).await
+                }
+                None => None,
+            };
+            if let Some(embedding) = current {
                 stored_hits += 1;
                 embedded.push(EmbeddedAgent {
                     agent: agent.clone(),
-                    embedding: emb.clone(),
+                    embedding,
                 });
                 continue;
             }
@@ -256,7 +351,25 @@ impl VectorStore {
             stored_misses += 1;
             let embed_start = Instant::now();
             let result: Result<Vec<f32>, RouterError> = match &routed {
-                Some(r) => embed_and_store_agent_routed(pool, agent, r, &model).await,
+                Some(r) => {
+                    match embed_and_store_agent_routed_tagged(pool, agent, r, &model).await {
+                        Ok((identity, stored)) => {
+                            let indexed = IndexedAgent {
+                                agent_id: agent.id,
+                                content_hash: agent_content_hash(&prompt, &identity),
+                                identity: &identity,
+                            };
+                            index_vector(&routed, cache.as_ref(), &model, indexed, stored)
+                                .await
+                                .ok_or_else(|| {
+                                    RouterError::Embedding(format!(
+                                        "a vector stored as {identity} doesn't fit the search space"
+                                    ))
+                                })
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 None => embed_and_store_agent(pool, agent, &api_key, &base_url, &model).await,
             };
             match result {
@@ -391,19 +504,28 @@ impl VectorStore {
         hit
     }
 
-    /// Provider/model the embedding actually runs on: the router's resolved route, or
-    /// the configured model on the direct OpenAI path.
-    fn embedding_identity(&self) -> String {
+    /// The space this store's vectors live in: the router's search space for its resolved
+    /// provider/model, or the configured model on the direct OpenAI path.
+    fn search_identity(&self) -> String {
         match &self.routed {
-            Some(r) => r.backend.embedding_identity(&self.model),
+            Some(r) => r.backend.search_identity(&self.model),
             None => format!("direct/{}", self.model),
         }
     }
 
-    /// Cache key for `text`: content plus resolved provider/model, so a provider or model
-    /// switch (e.g. Vertex 768-dim -> Gemini 3072-dim) never returns a stale vector.
+    /// The shortlist floor for a question made by the provider or (`local`) the local model: the
+    /// backend's, calibrated for its search space, else [`DEFAULT_SCORE_FLOOR`].
+    fn score_floor(&self, local: bool) -> f32 {
+        self.routed
+            .as_ref()
+            .and_then(|r| r.backend.score_floor(&self.model, local))
+            .unwrap_or(DEFAULT_SCORE_FLOOR)
+    }
+
+    /// Cache key for `text`: content plus the search space, so a provider, model or space switch
+    /// (e.g. Vertex 768-dim -> Gemini 3072-dim) never returns a stale vector.
     fn text_cache_key(&self, text: &str) -> i64 {
-        text_cache_key(&self.embedding_identity(), text)
+        text_cache_key(&self.search_identity(), text)
     }
 
     fn store_embedding(&self, text: &str, embedding: &[f32]) {
@@ -418,34 +540,53 @@ impl VectorStore {
         }
     }
 
-    /// Embed a single text string — reused by Reranker for history embedding.
-    /// Consults `text_cache` first when this store has one.
+    /// Embed a question (a query, or history plus a query, as the Reranker sends) to search with.
+    /// Consults `text_cache` first when this store has one. A vector the local model made while
+    /// the provider was down isn't cached, so the provider's comes back once it answers.
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>, RouterError> {
+        self.embed_question(text)
+            .await
+            .map(|(embedding, _local)| embedding)
+    }
+
+    /// [`Self::embed`], and whether the local model made the vector (the provider was down). A
+    /// cached vector is always the provider's.
+    async fn embed_question(&self, text: &str) -> Result<(Vec<f32>, bool), RouterError> {
         if !self.enabled {
             return Err(RouterError::Embedding("vector store is disabled".into()));
         }
         if let Some(cached) = self.cached_embedding(text) {
-            return Ok(cached);
+            return Ok((cached, false));
         }
-        let embedding: Vec<f32> = match &self.routed {
-            Some(r) => routed_embed(r, &self.model, &[text.to_string()])
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| RouterError::Embedding("empty embedding response".into()))?,
+        let (embedding, local): (Vec<f32>, bool) = match &self.routed {
+            Some(r) => {
+                let found =
+                    routed_search(r, &self.model, &[text.to_string()], EmbedRole::Query).await?;
+                let embedding = found
+                    .vectors
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| RouterError::Embedding("empty embedding response".into()))?;
+                (embedding, found.local)
+            }
             None => {
                 let client = Client::new();
-                embed_text(&client, &self.api_key, &self.base_url, &self.model, text).await?
+                let embedding =
+                    embed_text(&client, &self.api_key, &self.base_url, &self.model, text).await?;
+                (embedding, false)
             }
         };
-        self.store_embedding(text, &embedding);
-        Ok(embedding)
+        if !local {
+            self.store_embedding(text, &embedding);
+        }
+        Ok((embedding, local))
     }
 
-    /// Embed multiple texts, fetching only the ones missing from `text_cache`
-    /// in a single request — lets callers that need one embedding per
-    /// candidate (e.g. PACMS's coverage/diversity scoring) pay for at most one
-    /// HTTP round-trip per call, and none at all once the pool is warm.
+    /// Embed multiple texts as items (history messages and turns, compared against a question),
+    /// fetching only the ones missing from `text_cache` in a single request — lets callers that
+    /// need one embedding per candidate (e.g. PACMS's coverage/diversity scoring) pay for at most
+    /// one HTTP round-trip per call, and none at all once the pool is warm. Local vectors made
+    /// while the provider was down aren't cached.
     pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, RouterError> {
         if !self.enabled {
             return Err(RouterError::Embedding("vector store is disabled".into()));
@@ -468,22 +609,28 @@ impl VectorStore {
 
         if !misses.is_empty() {
             let miss_texts: Vec<String> = misses.iter().map(|(_, t)| t.clone()).collect();
-            let fetched: Vec<Vec<f32>> = match &self.routed {
-                Some(r) => routed_embed(r, &self.model, &miss_texts).await?,
+            let (fetched, local): (Vec<Vec<f32>>, bool) = match &self.routed {
+                Some(r) => {
+                    let found = routed_history_search(r, &self.model, &miss_texts).await?;
+                    (found.vectors, found.local)
+                }
                 None => {
                     let client = Client::new();
-                    embed_texts(
+                    let fetched = embed_texts(
                         &client,
                         &self.api_key,
                         &self.base_url,
                         &self.model,
                         &miss_texts,
                     )
-                    .await?
+                    .await?;
+                    (fetched, false)
                 }
             };
             for ((i, text), emb) in misses.into_iter().zip(fetched) {
-                self.store_embedding(&text, &emb);
+                if !local {
+                    self.store_embedding(&text, &emb);
+                }
                 result[i] = Some(emb);
             }
         }
@@ -521,7 +668,8 @@ impl VectorStore {
     /// Falls back to returning all agents when:
     ///   - Store is disabled (no API key or embeddings failed)
     ///   - Agent count < threshold (skip semantic search for small catalogs)
-    ///   - Top similarity score < 0.2 (no meaningful match found)
+    ///   - Top similarity score under the floor (no meaningful match found): the backend's floor
+    ///     for its search space, else [`DEFAULT_SCORE_FLOOR`]
     pub async fn shortlist(&self, query: &str, k: usize, threshold: usize) -> Vec<AgentCard> {
         let all: Vec<AgentCard> = self.agents.iter().map(|a| a.agent.clone()).collect();
 
@@ -529,10 +677,11 @@ impl VectorStore {
             return all;
         }
 
-        let query_emb = match self.embed(query).await {
-            Ok(e) => e,
+        let (query_emb, local) = match self.embed_question(query).await {
+            Ok(found) => found,
             Err(_) => return all,
         };
+        let floor: f32 = self.score_floor(local);
 
         let mut scored: Vec<(f32, &AgentCard)> = self
             .agents
@@ -542,13 +691,62 @@ impl VectorStore {
 
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-        if scored.first().map(|(s, _)| *s).unwrap_or(0.0) < 0.2 {
-            tracing::debug!("top cosine score < 0.2, returning all agents as fallback");
+        if scored.first().map(|(s, _)| *s).unwrap_or(0.0) < floor {
+            tracing::debug!(
+                floor,
+                "top cosine score under the floor, returning all agents as fallback"
+            );
             return all;
         }
 
         scored.into_iter().take(k).map(|(_, a)| a.clone()).collect()
     }
+}
+
+/// Which agent a stored vector belongs to, and what it was stored as: the key of its index vector.
+struct IndexedAgent<'a> {
+    agent_id: Uuid,
+    content_hash: i64,
+    identity: &'a str,
+}
+
+/// A stored vector as an index vector: through the router, in the backend's search space (`None`
+/// if it can't be used there); on the direct path, unchanged.
+///
+/// Shrinking into a smaller space is CPU work (about 0.3 ms a vector), so it runs on a blocking
+/// thread rather than an async worker, and with a `cache` it happens once per agent, content and
+/// space instead of on every build. A vector searched as stored needs neither.
+async fn index_vector(
+    routed: &Option<RoutedEmbedder>,
+    cache: Option<&IndexVectorCache>,
+    model: &str,
+    indexed: IndexedAgent<'_>,
+    stored: Vec<f32>,
+) -> Option<Vec<f32>> {
+    let Some(r) = routed else {
+        return Some(stored);
+    };
+    let space = r.backend.search_identity(model);
+    if space == indexed.identity {
+        return r.backend.to_search_space(indexed.identity, stored);
+    }
+    let key = (indexed.agent_id, indexed.content_hash, space);
+    if let Some(vector) = cache.and_then(|cache| cache.get(&key).map(|hit| hit.clone())) {
+        return Some(vector);
+    }
+    let backend = Arc::clone(&r.backend);
+    let identity = indexed.identity.to_owned();
+    let vector = tokio::task::spawn_blocking(move || backend.to_search_space(&identity, stored))
+        .await
+        .ok()
+        .flatten()?;
+    if let Some(cache) = cache {
+        if cache.len() >= MAX_CACHED_INDEX_VECTORS {
+            cache.clear();
+        }
+        cache.insert(key, vector.clone());
+    }
+    Some(vector)
 }
 
 pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -615,13 +813,27 @@ async fn embed_text(
 /// and returns their embeddings in the same order. The OpenAI embeddings API
 /// preserves input order in `data` (each item carries an `index`, and results
 /// are returned sorted by it), so a positional zip is safe here.
-async fn embed_texts(
+pub(crate) async fn embed_texts(
     client: &Client,
     api_key: &str,
     base_url: &str,
     model: &str,
     texts: &[String],
 ) -> Result<Vec<Vec<f32>>, RouterError> {
+    embed_texts_sorted(client, api_key, base_url, model, texts)
+        .await
+        .map_err(|failure| RouterError::Embedding(failure.message))
+}
+
+/// [`embed_texts`], with a failure sorted by what it means: OpenAI's own status when it answered,
+/// else an outage.
+pub(crate) async fn embed_texts_sorted(
+    client: &Client,
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    texts: &[String],
+) -> Result<Vec<Vec<f32>>, EmbedFailure> {
     let url = format!(
         "{}/v1/embeddings",
         nasiko_config::openai_base_url_without_v1(base_url)
@@ -635,23 +847,24 @@ async fn embed_texts(
         }))
         .send()
         .await
-        .map_err(|e| RouterError::Embedding(format!("OpenAI embeddings request failed: {e}")))?;
+        .map_err(|e| EmbedFailure::unsorted(format!("OpenAI embeddings request failed: {e}")))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(RouterError::Embedding(format!(
-            "OpenAI embeddings returned {status}: {body}"
-        )));
+        return Err(EmbedFailure::new(
+            EmbedFailureKind::from_status(status.as_u16()),
+            format!("OpenAI embeddings returned {status}: {body}"),
+        ));
     }
 
     let parsed: OpenAiEmbeddingResponse = resp
         .json()
         .await
-        .map_err(|e| RouterError::Embedding(format!("failed to parse embedding response: {e}")))?;
+        .map_err(|e| EmbedFailure::unsorted(format!("failed to parse embedding response: {e}")))?;
 
     if parsed.data.len() != texts.len() {
-        return Err(RouterError::Embedding(format!(
+        return Err(EmbedFailure::unsorted(format!(
             "expected {} embeddings, got {}",
             texts.len(),
             parsed.data.len()
@@ -659,6 +872,248 @@ async fn embed_texts(
     }
 
     Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
+}
+
+#[cfg(test)]
+mod index_vector_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::llm_backend::{LlmBackend, LlmError};
+
+    /// Stored vectors of 4 numbers, stored as `p/m`, searched in `space`; counts the shrinks.
+    struct ShrinkingBackend {
+        space: String,
+        shrinks: AtomicUsize,
+    }
+
+    impl ShrinkingBackend {
+        fn in_space(space: &str) -> Arc<Self> {
+            Arc::new(Self {
+                space: space.into(),
+                shrinks: AtomicUsize::new(0),
+            })
+        }
+
+        fn shrinks(&self) -> usize {
+            self.shrinks.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LlmBackend for ShrinkingBackend {
+        async fn chat(
+            &self,
+            _call: &LlmCallContext,
+            _body: serde_json::Value,
+        ) -> Result<serde_json::Value, LlmError> {
+            Err(LlmError::failed(None, "no chat"))
+        }
+
+        async fn embed(
+            &self,
+            _call: &LlmCallContext,
+            _model: &str,
+            _texts: &[String],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            Err("every agent has a stored vector".into())
+        }
+
+        fn embedding_identity(&self, _model: &str) -> String {
+            "p/m".into()
+        }
+
+        fn search_identity(&self, _model: &str) -> String {
+            self.space.clone()
+        }
+
+        fn to_search_space(&self, identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
+            if identity == self.space {
+                return Some(stored);
+            }
+            self.shrinks.fetch_add(1, Ordering::SeqCst);
+            Some(stored[..2].to_vec())
+        }
+
+        fn provider(&self) -> String {
+            "fake".into()
+        }
+    }
+
+    fn card(name: &str, description: &str) -> AgentCard {
+        let mut card = AgentCard {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            description: description.into(),
+            skills: vec![],
+            tags: vec![],
+            url: None,
+            embedding: Some(vec![1.0, 2.0, 3.0, 4.0]),
+            embedding_content_hash: None,
+        };
+        card.embedding_content_hash = Some(agent_content_hash(&agent_prompt(&card), "p/m"));
+        card
+    }
+
+    fn routed(backend: &Arc<ShrinkingBackend>) -> RoutedEmbedder {
+        RoutedEmbedder {
+            backend: Arc::clone(backend) as SharedLlmBackend,
+            call: LlmCallContext {
+                user_id: Uuid::nil(),
+                component: "test".into(),
+                session_id: None,
+            },
+        }
+    }
+
+    /// Never connects: every agent has a current stored vector, so nothing is embedded or saved.
+    fn pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@localhost/unused")
+            .expect("lazy pool")
+    }
+
+    async fn build(
+        backend: &Arc<ShrinkingBackend>,
+        agents: &[AgentCard],
+        cache: &IndexVectorCache,
+    ) -> VectorStore {
+        VectorStore::build_routed_cached(
+            agents.to_vec(),
+            routed(backend),
+            "m".into(),
+            Arc::clone(cache),
+            &pool(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_cached_build_shrinks_each_agent_once() {
+        let backend = ShrinkingBackend::in_space("p/m+small");
+        let cache: IndexVectorCache = Arc::new(DashMap::new());
+        let agents = [card("weather", "forecasts"), card("books", "novels")];
+
+        let first = build(&backend, &agents, &cache).await;
+        assert_eq!(backend.shrinks(), 2);
+        assert!(first.agents.iter().all(|a| a.embedding.len() == 2));
+
+        let second = build(&backend, &agents, &cache).await;
+        assert_eq!(backend.shrinks(), 2, "the second build reused both");
+        assert!(second.agents.iter().all(|a| a.embedding.len() == 2));
+    }
+
+    #[tokio::test]
+    async fn an_edited_agent_or_another_space_is_shrunk_again() {
+        let backend = ShrinkingBackend::in_space("p/m+small");
+        let cache: IndexVectorCache = Arc::new(DashMap::new());
+        let mut agents = [card("weather", "forecasts"), card("books", "novels")];
+        build(&backend, &agents, &cache).await;
+
+        let edited = card("books", "novels and poems");
+        agents[1] = AgentCard {
+            id: agents[1].id,
+            ..edited
+        };
+        build(&backend, &agents, &cache).await;
+        assert_eq!(backend.shrinks(), 3, "only the edited agent");
+
+        let other_space = ShrinkingBackend::in_space("p/m+other");
+        build(&other_space, &agents, &cache).await;
+        assert_eq!(
+            other_space.shrinks(),
+            2,
+            "nothing from another space is reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vector_searched_as_stored_is_neither_shrunk_nor_cached() {
+        let backend = ShrinkingBackend::in_space("p/m");
+        let cache: IndexVectorCache = Arc::new(DashMap::new());
+        let store = build(&backend, &[card("weather", "forecasts")], &cache).await;
+        assert_eq!(backend.shrinks(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(store.agents[0].embedding.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_uncached_build_shrinks_every_time() {
+        let backend = ShrinkingBackend::in_space("p/m+small");
+        let agents = [card("weather", "forecasts")];
+        for _ in 0..2 {
+            VectorStore::build_routed(agents.to_vec(), routed(&backend), "m".into(), &pool()).await;
+        }
+        assert_eq!(backend.shrinks(), 2);
+    }
+
+    /// Answers history batches only, and counts them.
+    #[derive(Default)]
+    struct HistoryBackend {
+        batches: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmBackend for HistoryBackend {
+        async fn chat(
+            &self,
+            _call: &LlmCallContext,
+            _body: serde_json::Value,
+        ) -> Result<serde_json::Value, LlmError> {
+            Err(LlmError::failed(None, "no chat"))
+        }
+
+        async fn embed(
+            &self,
+            _call: &LlmCallContext,
+            _model: &str,
+            _texts: &[String],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            Err("earlier messages are embedded as a history batch".into())
+        }
+
+        async fn embed_history_for_search(
+            &self,
+            _call: &LlmCallContext,
+            _model: &str,
+            texts: &[String],
+        ) -> Result<SearchEmbeddings, String> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            Ok(SearchEmbeddings {
+                vectors: texts.iter().map(|_| vec![1.0, 0.0]).collect(),
+                local: false,
+            })
+        }
+
+        fn provider(&self) -> String {
+            "fake".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_earlier_messages_is_embedded_as_one_history_batch() {
+        let backend = Arc::new(HistoryBackend::default());
+        let store = VectorStore::build_routed(
+            vec![],
+            RoutedEmbedder {
+                backend: Arc::clone(&backend) as SharedLlmBackend,
+                call: LlmCallContext {
+                    user_id: Uuid::nil(),
+                    component: "test".into(),
+                    session_id: None,
+                },
+            },
+            "m".into(),
+            &pool(),
+        )
+        .await;
+        let texts = vec!["first".to_string(), "second".to_string()];
+        let vectors = store.embed_batch(&texts).await.unwrap();
+        assert_eq!(vectors, vec![vec![1.0, 0.0], vec![1.0, 0.0]]);
+        assert_eq!(backend.batches.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[cfg(test)]

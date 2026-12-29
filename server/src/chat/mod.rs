@@ -1,8 +1,10 @@
 pub mod attachment_policy;
 pub mod attachment_store;
 mod cold;
+mod collect;
 pub mod discovered_turns;
 pub(crate) mod external_turn;
+mod model_pick;
 pub(crate) mod models;
 mod routes;
 pub mod turn_artifacts;

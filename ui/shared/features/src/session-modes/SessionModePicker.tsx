@@ -1,7 +1,8 @@
 /**
- * The connected session-mode picker: reads a harness session's modes, picks one for its next turn, and shows the pick
- * as soon as it is asked for (rolled back with a toast when the server refuses). A session the server has no modes
- * for (a bare 404: an older server, or a session that is not a harness session) shows nothing.
+ * The connected session-mode picker: reads a harness session's modes (its harness's own), picks one for its next turn,
+ * and shows the pick as soon as it is asked for (rolled back with a toast when the server refuses). A session the server
+ * has no modes for (a bare 404: an older server, or a session that is not a harness session), or whose harness has none
+ * of its own, shows nothing.
  *
  * Confirmation is spoken through the host page's one live region (`useAnnounce`), never a second one of its own.
  */
@@ -14,7 +15,7 @@ import { Button } from '@nasiko/ui/primitives/button'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { useSessionModes, useSetSessionMode } from './api'
 import { copy } from './copy'
-import { nameOfKey, pickFailedText, warningTexts, withPick } from './logic'
+import { hasModes, nameOfKey, pickFailedText, warningTexts, withPick } from './logic'
 import { ModeSelector, ModeWarnings } from './ModeSelector'
 
 export function SessionModePicker({
@@ -55,6 +56,7 @@ export function SessionModePicker({
   }
 
   const modes = query.data
+  if (!hasModes(modes)) return null
   // While a save runs the picker shows what was asked; after it (success or failure) the refetched view decides.
   const shown =
     set.isPending && set.variables !== undefined ? withPick(modes, set.variables) : modes

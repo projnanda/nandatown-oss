@@ -27,6 +27,10 @@ export interface AgentView {
   skills: Skill[]
   tags: string[]
   canManage: boolean
+  /** `can_change_code`: may upload a new version, activate one, roll back or change the URL (owner or superuser). */
+  canChangeCode: boolean
+  /** `can_invoke`: may chat with or call the agent. An admin managing a member's private agent may not. */
+  canInvoke: boolean
   isHarness: boolean
   integrationId: string | null
   /** `compress_enabled` (catalog/routes.rs `AgentDetailResponse`): the Token optimization switch; absent reads as off. */
@@ -122,6 +126,10 @@ export function normalizeDetail(d: AgentDetailResponse): AgentView {
     skills: skills(raw.skills),
     tags: strings(raw.tags),
     canManage: bool(raw.can_manage),
+    // An older server sends neither: managing meant owning, and the detail page meant access.
+    canChangeCode:
+      typeof raw.can_change_code === 'boolean' ? raw.can_change_code : bool(raw.can_manage),
+    canInvoke: typeof raw.can_invoke === 'boolean' ? raw.can_invoke : true,
     isHarness: isHarness({
       is_coding_agent: bool(raw.is_coding_agent),
       tags: strings(raw.tags),
@@ -158,6 +166,14 @@ export function safeHttpUrl(v: string | null | undefined): string | null {
 export function safeHttpsUrl(v: string | null | undefined): string | null {
   const u = safeHttpUrl(v)
   return u?.startsWith('https:') ? u : null
+}
+
+const IMAGE_DATA_URI = /^data:image\/(?:png|svg\+xml|webp|jpeg|gif);base64,[A-Za-z0-9+/]+=*$/
+
+/** Images (icons, logos): https, or a base64 image the server stored with the row. */
+export function safeImageUrl(v: string | null | undefined): string | null {
+  if (v && IMAGE_DATA_URI.test(v)) return v
+  return safeHttpsUrl(v)
 }
 
 export const isUuid = (v: string): boolean =>

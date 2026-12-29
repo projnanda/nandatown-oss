@@ -28,11 +28,16 @@ use super::auth_layer::rejected_body;
 use crate::LlmRouterCtx;
 use crate::auth::{EvalScope, caller_credential, verify_agent_token, verify_session_credential};
 use crate::error::GatewayError;
+use crate::granted::{self, WireFormat, replies};
+use crate::grants::{CallKind, GrantAnswer, GrantRequest};
 use crate::inbound::{ChatStreamRenderer, InboundFormat, inbound_for};
 use crate::ir::{ChatChunk, Usage};
 use crate::payer;
 use crate::providers::{ProviderError, fallback};
-use crate::resolver::{ConfigSubject, PgRegistry, RegistryStore, RequestHint, resolve_for};
+use crate::resolver::{
+    ConfigSubject, GrantOnCall, PgRegistry, RegistryStore, RequestHint, resolve_for,
+    resolve_granted,
+};
 use crate::routing::boundary::{TRACEPARENT_HEADER, parse_flow_id};
 use crate::routing::{self, BoundarySignals, RouteInputs};
 use crate::turns::{self, StreamedReply, TurnRecorder, TurnStart};
@@ -48,6 +53,9 @@ pub(crate) struct RoutedRequest {
     /// What payload compression did to this request, for its usage rows. Set by the Responses
     /// surface after routing; `chat_core` passes its own stats straight to its rows instead.
     pub compression: crate::compress::Ledger,
+    /// The model routing chose over the configured one, if it did; remembered as refused
+    /// when the provider turns it down (see [`routing::refusals`]).
+    pub router_pick: Option<String>,
     /// Pre-serialized `metadata.routing` block for this request's calls
     /// (`RouteDecision::to_metadata`): which precedence level chose the model, which tier it drew,
     /// and whether that overrode the resolver's model (NAS-1263). Every call of the request —
@@ -74,6 +82,9 @@ pub(crate) struct RequestSignals {
     /// in-flight tool loop sticky. Only used when the resolved agent is a coding-agent
     /// integration.
     pub is_tool_continuation: bool,
+    /// Whether the request carries tool definitions, so a model the router picks for it
+    /// must accept them (see [`RouteInputs::needs_tools`]).
+    pub needs_tools: bool,
 }
 
 /// Record a call's four token classes on its `gen_ai` span.
@@ -335,42 +346,88 @@ async fn count_tokens_as(
     caller: AuthedCaller,
     mut body: Value,
 ) -> Result<Response, GatewayError> {
-    let (agent_id, owner_id) = match caller {
+    // A count has no flow attribution, so a key grant is asked for the one person it knows: the
+    // session's user, else the token's owner. A replay-eval attempt is never asked.
+    let (agent_id, owner_id, session_user, eval) = match caller {
         AuthedCaller::Agent {
-            agent_id, owner_id, ..
-        } => (agent_id, owner_id),
+            agent_id,
+            owner_id,
+            eval,
+        } => (agent_id, owner_id, None, eval),
         AuthedCaller::Session(claims) => {
             let owner_id = lookup_agent_owner(&ctx.db, &claims.agent_id).await?;
-            (claims.agent_id, owner_id)
+            (claims.agent_id, owner_id, Some(claims.user_id), None)
         }
     };
     let hint = RequestHint {
         provider: Some(InboundFormat::Anthropic.provider_label()),
         model: body["model"].as_str(),
     };
-    let resolved =
-        crate::resolver::resolve(store, &ctx.cache, &ctx.cfg, &agent_id, &owner_id, hint).await?;
-    if resolved.provider != "anthropic" {
+    let granted = match eval {
+        Some(_) => GrantAnswer::NotGranted,
+        None => {
+            ask_key_grants(
+                ctx,
+                &agent_id,
+                session_user.as_deref().unwrap_or(&owner_id),
+                None,
+                CallKind::TokenCount,
+                hint,
+            )
+            .await?
+        }
+    };
+    let (provider, model, api_key, key_reference) = match granted {
+        GrantAnswer::Granted(grant) => {
+            // The count endpoint takes file ids, which would let a caller probe the
+            // organization's stored files.
+            granted::check_fields(WireFormat::Messages, &body)?;
+            (
+                grant.provider,
+                grant.model,
+                grant.api_key,
+                Some(grant.reference),
+            )
+        }
+        GrantAnswer::Refused(refusal) => return Err(GatewayError::GrantRefused(refusal)),
+        GrantAnswer::NotGranted => {
+            let resolved =
+                crate::resolver::resolve(store, &ctx.cache, &ctx.cfg, &agent_id, &owner_id, hint)
+                    .await?;
+            (resolved.provider, resolved.model, resolved.api_key, None)
+        }
+    };
+    if provider != "anthropic" {
         return Ok((
             axum::http::StatusCode::NOT_IMPLEMENTED,
             crate::error::error_body(
                 axum::http::StatusCode::NOT_IMPLEMENTED,
                 &format!(
-                    "count_tokens is available only when the agent's model is served by Anthropic (this agent uses {})",
-                    resolved.provider
+                    "count_tokens is available only when the agent's model is served by Anthropic (this agent uses {provider})"
                 ),
             ),
         )
             .into_response());
     }
-    body["model"] = Value::String(resolved.model);
-    let counted = crate::providers::anthropic::count_tokens(
+    body["model"] = Value::String(model);
+    let counted = match crate::providers::anthropic::count_tokens(
         &ctx.http,
         &ctx.cfg.anthropic_api_base,
-        &resolved.api_key,
+        &api_key,
         &body,
     )
-    .await?;
+    .await
+    {
+        Ok(counted) => counted,
+        Err(error) => {
+            return Err(match key_reference {
+                Some(reference) => {
+                    replies::granted_error(&*ctx.key_grants, reference, &provider, error).await
+                }
+                None => error.into(),
+            });
+        }
+    };
     Ok(Json(counted).into_response())
 }
 
@@ -462,7 +519,7 @@ async fn chat_core_as(
     );
 
     let inbound = inbound_for(format);
-    let mut req = inbound.parse_chat(body)?;
+    let (mut req, sent) = inbound.parse_chat_keeping(body)?;
     if let Some(stream) = force_stream {
         req.stream = Some(stream);
     }
@@ -485,6 +542,7 @@ async fn chat_core_as(
         query: routing::latest_user_query(&req.messages).map(crate::attachments::strip_markers),
         turn_ordinal: routing::user_turn_ordinal(&req.messages),
         is_tool_continuation: routing::is_tool_continuation(&req.messages),
+        needs_tools: req.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
     };
     // Capture the session id before `session` is moved into routing below; used to
     // stamp `session.id` on the gen_ai span so a coding agent's orphan LLM trace is
@@ -509,10 +567,12 @@ async fn chat_core_as(
         flow_id,
         attribution_source,
         compression: _,
+        router_pick,
         routing_metadata,
         sticky_conv_id,
         eval_attempt,
     } = routed;
+    hold_to_grant_rules(format, &resolved, &req, sent)?;
     // A discovered agent's call is also a turn of its conversation (see `crate::turns`). Read
     // the user message before compression can rewrite the request.
     // In a tool loop the latest user message is the question every call of the loop repeats,
@@ -610,6 +670,34 @@ async fn chat_core_as(
         skipped = ?brevity.err(),
         "brevity: directive decision"
     );
+
+    // ── content guardrail seam (request) ──────────────────────────────────────────────────
+    // Before compact_tools, which keeps a copy of `req` (`Compacted::native`) for its native
+    // retry: scanned here, that copy carries the redaction too, and only the platform's own
+    // call-format instruction is appended after the scan. Before `sent_bytes`, so it reflects
+    // any redaction; before dispatch, so a reject never reaches a provider.
+    // OSS's `NoGuardrail` always answers `Pass` — this is dead weight until a distribution
+    // supplies a real guardrail.
+    match crate::guardrail::scan_chat_request(ctx.content_guardrail.as_ref(), &mut req).await {
+        crate::guardrail::GuardrailOutcome::Pass => {}
+        crate::guardrail::GuardrailOutcome::Redacted(findings) => {
+            tracing::info!(
+                target: "nasiko::llm_router::guardrail",
+                %agent_id,
+                rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                "content guardrail: request redacted before dispatch"
+            );
+        }
+        crate::guardrail::GuardrailOutcome::Rejected(reason) => {
+            tracing::info!(
+                target: "nasiko::llm_router::guardrail",
+                %agent_id,
+                %reason,
+                "content guardrail: request rejected"
+            );
+            return Err(GatewayError::BadRequest(reason));
+        }
+    }
 
     // ── compact tool schemas (opt-in, `TOKEN_COMPACT_TOOLS`) ──────────────────────────────
     // After brevity and before `sent_bytes`, so the ledger measures the payload actually sent.
@@ -711,6 +799,7 @@ async fn chat_core_as(
 
     let started = Instant::now();
     let platform_paid = resolved.platform_paid;
+    let key_grant = resolved.key_grant.clone();
     // Every attempt that reached a provider and failed is billed as its own call, whether or
     // not a fallback then succeeded (the success row is written below, unchanged).
     let failed_scope = usage::CallScope {
@@ -736,8 +825,14 @@ async fn chat_core_as(
             &ctx.pricing,
             &ctx.ledger,
             &failed_scope,
-            attempts.take_failed(),
+            noted_failures(
+                ctx,
+                &resolved.provider,
+                router_pick.as_deref(),
+                &mut attempts,
+            ),
         );
+        mark_refused_key(ctx, &resolved, established.as_ref().err()).await;
         let (stream, (provider, model)) = established?;
         forget_route_that_did_not_answer(
             ctx,
@@ -761,6 +856,7 @@ async fn chat_core_as(
             flow_id,
             attribution_source,
             platform_paid,
+            key_grant,
             compress_metadata: compression.to_metadata(),
             brevity_metadata: brevity_metadata.clone(),
             compact_tools_metadata: compact_tools_metadata(compact_outcome.0, compact_outcome.1),
@@ -770,6 +866,7 @@ async fn chat_core_as(
             span: llm_span.clone(),
             turn,
             eval_attempt,
+            content_guardrail: ctx.content_guardrail.clone(),
         });
     }
 
@@ -791,8 +888,14 @@ async fn chat_core_as(
         &ctx.pricing,
         &ctx.ledger,
         &failed_scope,
-        attempts.take_failed(),
+        noted_failures(
+            ctx,
+            &resolved.provider,
+            router_pick.as_deref(),
+            &mut attempts,
+        ),
     );
+    mark_refused_key(ctx, &resolved, answered.as_ref().err()).await;
     let (mut resp, (mut provider, mut model)) = answered?;
     forget_route_that_did_not_answer(
         ctx,
@@ -836,6 +939,7 @@ async fn chat_core_as(
                 flow_id: flow_id.clone(),
                 attribution_source,
                 platform_paid,
+                key_grant: key_grant.clone(),
                 compress_metadata: compression.to_metadata(),
                 brevity_metadata: brevity_metadata.clone(),
                 compact_tools_metadata: compact_tools_metadata(
@@ -872,10 +976,45 @@ async fn chat_core_as(
             &ctx.pricing,
             &ctx.ledger,
             &failed_scope,
-            attempts.take_failed(),
+            noted_failures(
+                ctx,
+                &resolved.provider,
+                router_pick.as_deref(),
+                &mut attempts,
+            ),
         );
+        mark_refused_key(ctx, &resolved, resent.as_ref().err()).await;
         (resp, (provider, model)) = resent?;
     }
+
+    // ── content guardrail seam (response) ─────────────────────────────────────────────────
+    // After compact-tools decoding (so a scan sees the model's real tool calls, not a
+    // transitional compact-format string) and before the turn is recorded or the reply is
+    // returned, so a redaction reaches conversation history and the caller identically. A
+    // rejected reply is still billed below: the provider answered and charged for it.
+    let response_rejected =
+        match crate::guardrail::scan_chat_response(ctx.content_guardrail.as_ref(), &mut resp).await
+        {
+            crate::guardrail::GuardrailOutcome::Pass => None,
+            crate::guardrail::GuardrailOutcome::Redacted(findings) => {
+                tracing::info!(
+                    target: "nasiko::llm_router::guardrail",
+                    %agent_id,
+                    rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                    "content guardrail: response redacted"
+                );
+                None
+            }
+            crate::guardrail::GuardrailOutcome::Rejected(reason) => {
+                tracing::info!(
+                    target: "nasiko::llm_router::guardrail",
+                    %agent_id,
+                    %reason,
+                    "content guardrail: response rejected"
+                );
+                Some(reason)
+            }
+        };
     let latency_ms = started.elapsed().as_millis() as i64;
 
     // Record effective model and token usage on the server-side gen_ai span.
@@ -889,7 +1028,8 @@ async fn chat_core_as(
             .map_or(0, Vec::len),
     );
 
-    if let Some(turn) = turn {
+    // A rejected reply never reaches conversation history.
+    if let Some(turn) = turn.filter(|_| response_rejected.is_none()) {
         ctx.turn_recorder.record(turn.finish(
             (agent_id.clone(), owner_id.clone()),
             turns::reply_text(&resp),
@@ -913,10 +1053,14 @@ async fn chat_core_as(
             reasoning_tokens: None,
             latency_ms,
             streaming: false,
-            finish_reason: resp.choices.first().and_then(|c| c.finish_reason.clone()),
+            finish_reason: match response_rejected {
+                Some(_) => Some(crate::guardrail::REJECTED_FINISH_REASON.into()),
+                None => resp.choices.first().and_then(|c| c.finish_reason.clone()),
+            },
             flow_id,
             attribution_source,
             platform_paid,
+            key_grant,
             compress_metadata: compression.to_metadata(),
             brevity_metadata: brevity_metadata.clone(),
             compact_tools_metadata: compact_tools_metadata(compact_outcome.0, compact_outcome.1),
@@ -929,7 +1073,31 @@ async fn chat_core_as(
         },
     );
 
+    if let Some(reason) = response_rejected {
+        return Err(GatewayError::BadRequest(reason));
+    }
     Ok(Json(inbound.render_chat_response(resp)).into_response())
+}
+
+/// Holds a call on a key grant to the fields a granted key allows ([`granted::check_fields`]); any
+/// other call passes untouched. `sent` is the body as the caller sent it when the parser kept it;
+/// OpenAI's parser does not, and `req` serializes back to the same body. Taking `sent` by value
+/// frees it here, so a call with no grant holds it no longer than the resolve.
+fn hold_to_grant_rules(
+    format: InboundFormat,
+    resolved: &crate::resolver::ResolvedConfig,
+    req: &crate::ir::ChatRequest,
+    sent: Option<Value>,
+) -> Result<(), GatewayError> {
+    if resolved.key_grant.is_none() {
+        return Ok(());
+    }
+    let sent = match sent {
+        Some(sent) => sent,
+        None => serde_json::to_value(req)
+            .map_err(|e| GatewayError::Internal(format!("chat request did not serialize: {e}")))?,
+    };
+    granted::check_fields(format.into(), &sent)
 }
 
 /// [`resolve_routed_request_scoped`] for a caller with no eval scope (the tests' entry point).
@@ -978,6 +1146,7 @@ pub(crate) async fn resolve_routed_request_scoped(
     // itself instead for these agents. An A2A agent the CLI discovered on a user's machine is
     // in the same position (Nasiko never calls it, so no flow exists), and its calls are
     // likewise billed to its owner rather than refused for a missing traceparent.
+    let needs_tools = signals.needs_tools;
     let (boundary, flow_id, billed_user_id, attribution_source, query, acting_user) =
         if let Some(s) = session.as_ref() {
             // Session-bound coding agent: the signed token names the user, so bill that
@@ -1051,29 +1220,52 @@ pub(crate) async fn resolve_routed_request_scoped(
                 attribution.user_id,
             )
         };
-    let (subject, retry_after) =
-        payer::subject_for_call(store, ctx.payer.as_ref(), &agent_id, &owner_id, acting_user)
-            .await?;
-    let eval_config = eval.and_then(|e| e.llm_config_id);
-    let mut resolved = if let Some(config_id) = eval_config {
-        crate::resolver::resolve_eval(
-            store, &ctx.cache, &ctx.cfg, &agent_id, subject, config_id, hint,
-        )
-        .await
-        .map_err(|e| payer::allowance_error(e, retry_after))?
+    // A key grant covering this call replaces the caller's own configuration and the payer's
+    // ruling. A replay-eval attempt runs on the config its token names, so it is never asked.
+    let granted = match eval {
+        Some(_) => None,
+        None => {
+            granted_config(
+                ctx,
+                store,
+                &agent_id,
+                &billed_user_id,
+                flow_id.as_deref(),
+                hint,
+            )
+            .await?
+        }
+    };
+    let mut resolved = if let Some(granted) = granted {
+        granted
     } else {
-        match resolve_for(store, &ctx.cache, &ctx.cfg, &agent_id, subject, hint).await {
-            Err(no_key @ GatewayError::NoApiKey { .. })
-                if matches!(subject, ConfigSubject::Owner(_)) =>
-            {
-                match payer::cover_owner_call(ctx.payer.as_ref(), &owner_id, acting_user).await? {
-                    Some(covered) => {
-                        resolve_for(store, &ctx.cache, &ctx.cfg, &agent_id, covered, hint).await?
+        let (subject, retry_after) =
+            payer::subject_for_call(store, ctx.payer.as_ref(), &agent_id, &owner_id, acting_user)
+                .await?;
+        let eval_config = eval.and_then(|e| e.llm_config_id);
+        if let Some(config_id) = eval_config {
+            crate::resolver::resolve_eval(
+                store, &ctx.cache, &ctx.cfg, &agent_id, subject, config_id, hint,
+            )
+            .await
+            .map_err(|e| payer::allowance_error(e, retry_after))?
+        } else {
+            match resolve_for(store, &ctx.cache, &ctx.cfg, &agent_id, subject, hint).await {
+                Err(no_key @ GatewayError::NoApiKey { .. })
+                    if matches!(subject, ConfigSubject::Owner(_)) =>
+                {
+                    match payer::cover_owner_call(ctx.payer.as_ref(), &owner_id, acting_user)
+                        .await?
+                    {
+                        Some(covered) => {
+                            resolve_for(store, &ctx.cache, &ctx.cfg, &agent_id, covered, hint)
+                                .await?
+                        }
+                        None => return Err(no_key),
                     }
-                    None => return Err(no_key),
                 }
+                resolved => resolved.map_err(|e| payer::allowance_error(e, retry_after))?,
             }
-            resolved => resolved.map_err(|e| payer::allowance_error(e, retry_after))?,
         }
     };
     // Model routing: the resolver fixed provider/key/params; routing may override only model.
@@ -1095,6 +1287,7 @@ pub(crate) async fn resolve_routed_request_scoped(
             signals: &boundary,
             query: query.as_deref(),
             tier_seed: ctx.cfg.router_tier_seed,
+            needs_tools,
         },
     )
     .await;
@@ -1109,26 +1302,42 @@ pub(crate) async fn resolve_routed_request_scoped(
         model_overridden,
         "chat_core: model routing decision"
     );
-    // Built before the override below consumes `decision.model`, so the block records the decision
-    // as it was made rather than what survived it.
-    let routing_metadata = Some(decision.to_metadata(model_overridden));
+    // A pin is the user's lock, never a pick to second-guess or pass over.
+    let is_pick = model_overridden && decision.source != routing::RouteSource::Pinned;
+    let refused = is_pick
+        && ctx
+            .refused_picks
+            .contains(&resolved.provider, &decision.model);
+    let mut router_pick = None;
     let mut sticky_conv_id = None;
-    if model_overridden {
+    if refused {
+        tracing::info!(
+            target: "nasiko::llm_router::chat",
+            %agent_id,
+            refused = %decision.model, kept = %resolved.model,
+            "chat_core: the provider refused this pick recently; keeping the configured model"
+        );
+    } else if model_overridden {
         tracing::info!(
             target: "nasiko::llm_router::chat",
             %agent_id,
             from = %resolved.model, to = %decision.model,
             "chat_core: router overrode the resolved model"
         );
+        if is_pick {
+            router_pick = Some(decision.model.clone());
+        }
         keep_configured_model_as_fallback(&mut resolved);
         if matches!(
             decision.source,
             routing::RouteSource::CacheHit | routing::RouteSource::Classified
         ) {
-            sticky_conv_id = boundary.conv_id;
+            sticky_conv_id = boundary
+                .conv_id
+                .map(|conv| routing::sticky_key(&conv, &resolved.provider));
         }
         resolved.litellm_model = format!("{}/{}", resolved.provider, decision.model);
-        resolved.model = decision.model;
+        resolved.model = decision.model.clone();
     }
     if resolved.pinned_model.is_some() {
         // Compliance lock (Level 1): a pinned agent never re-routes. Disable fallbacks so an
@@ -1140,6 +1349,12 @@ pub(crate) async fn resolve_routed_request_scoped(
         );
         resolved.fallback_models.clear();
     }
+    apply_price_gate(ctx, &mut resolved, &mut router_pick).await?;
+    // Built after the price gate, so the block says whether the router's model was served: a
+    // refused pick, or one the gate swapped for a fallback, was not applied.
+    let routing_metadata = Some(
+        decision.to_metadata(model_overridden && !refused && resolved.model == decision.model),
+    );
     let eval_attempt = crate::eval_tag::eval_attempt(
         headers,
         resolved.coding_integration.as_deref(),
@@ -1153,9 +1368,34 @@ pub(crate) async fn resolve_routed_request_scoped(
         flow_id,
         attribution_source,
         compression: crate::compress::Ledger::default(),
+        router_pick,
         routing_metadata,
         sticky_conv_id,
     })
+}
+
+/// The failed attempts of this request, for billing, after noting a router pick among them
+/// that the provider refused (see [`routing::refusals`]).
+fn noted_failures(
+    ctx: &LlmRouterCtx,
+    provider: &str,
+    pick: Option<&str>,
+    attempts: &mut crate::providers::attempts::AttemptLog,
+) -> Vec<usage::FailedAttempt> {
+    let failed = attempts.take_failed();
+    ctx.refused_picks.note(provider, pick, &failed);
+    failed
+}
+
+/// Tells the keeper of a granted key when the chain's last word is the provider refusing it.
+async fn mark_refused_key(
+    ctx: &LlmRouterCtx,
+    resolved: &crate::resolver::ResolvedConfig,
+    failure: Option<&GatewayError>,
+) {
+    if let (Some(grant), Some(error)) = (&resolved.key_grant, failure) {
+        replies::mark_failed_key(&*ctx.key_grants, grant.reference, error).await;
+    }
 }
 
 fn keep_configured_model_as_fallback(resolved: &mut crate::resolver::ResolvedConfig) {
@@ -1190,11 +1430,69 @@ pub(crate) async fn forget_route_that_did_not_answer(
     ctx.router_cache.forget(conv_id, agent_id).await;
 }
 
+/// A custom provider's model must pass the price gate. Refuse the resolved model when no trusted
+/// source prices it, and drop the same-provider fallbacks that none prices, so a retry never
+/// lands on a model the first attempt could not. A cross-provider fallback is a built-in
+/// provider's, which the gate does not cover.
+///
+/// A model the router picked (`router_pick`) is not the user's choice, and nothing filtered an
+/// operator override or a config tier model through the gate. When the gate refuses such a pick
+/// the turn moves to the first same-provider fallback it admits (the configured model is queued
+/// first) rather than failing, and `router_pick` is cleared: that model is no longer the one sent.
+async fn apply_price_gate(
+    ctx: &LlmRouterCtx,
+    resolved: &mut crate::resolver::ResolvedConfig,
+    router_pick: &mut Option<String>,
+) -> Result<(), GatewayError> {
+    if resolved.custom_endpoint.is_none() {
+        return Ok(());
+    }
+    if let Err(refused) = ctx
+        .price_gate
+        .ensure(&resolved.provider, &resolved.model)
+        .await
+    {
+        if router_pick.as_deref() != Some(resolved.model.as_str()) {
+            return Err(refused);
+        }
+        let mut admitted = None;
+        for (i, entry) in resolved.fallback_models.iter().enumerate() {
+            let (provider, model) = fallback::split_prefixed(entry, &resolved.provider);
+            if provider == resolved.provider && ctx.price_gate.permits(&provider, &model).await {
+                admitted = Some((i, model));
+                break;
+            }
+        }
+        let Some((i, model)) = admitted else {
+            return Err(refused);
+        };
+        tracing::warn!(
+            target: "nasiko::llm_router::chat",
+            provider = %resolved.provider, refused = %resolved.model, served = %model,
+            "chat_core: the router's pick has no verified price; serving the first admitted fallback"
+        );
+        resolved.fallback_models.remove(i);
+        resolved.litellm_model = format!("{}/{}", resolved.provider, model);
+        resolved.model = model;
+        *router_pick = None;
+    }
+    let mut kept = Vec::new();
+    for entry in std::mem::take(&mut resolved.fallback_models) {
+        let (provider, model) = fallback::split_prefixed(&entry, &resolved.provider);
+        if provider != resolved.provider || ctx.price_gate.permits(&provider, &model).await {
+            kept.push(entry);
+        }
+    }
+    resolved.fallback_models = kept;
+    Ok(())
+}
+
 /// Whether the agent runs outside any flow: a coding-agent CLI integration, or an A2A agent the
 /// CLI discovered on a user's machine. Read before its config is resolved (the config depends on
 /// who the call is attributed to, and neither kind is ever attributed). A missing agent row is
-/// `NoRegistryEntry`, as the resolver reports it.
-async fn runs_outside_flows(
+/// `NoRegistryEntry`, as the resolver reports it. Public so a layer in front of the gateway bills
+/// the same person for these agents as the gateway does.
+pub async fn runs_outside_flows(
     store: &dyn RegistryStore,
     agent_id: &str,
 ) -> Result<bool, GatewayError> {
@@ -1206,6 +1504,57 @@ async fn runs_outside_flows(
         .map_err(|e| GatewayError::Internal(format!("registry read failed: {e}")))?
         .ok_or_else(no_entry)?;
     Ok(flags.is_coding_agent || flags.is_discovered_agent)
+}
+
+/// Ask the key grant seam about one call by `agent_id`, billed to `billed_user_id`. A billed id
+/// that is not a UUID (a token with no owner claim) is asked as no billed person.
+async fn ask_key_grants(
+    ctx: &LlmRouterCtx,
+    agent_id: &str,
+    billed_user_id: &str,
+    flow_id: Option<&str>,
+    kind: CallKind,
+    hint: RequestHint<'_>,
+) -> Result<GrantAnswer, GatewayError> {
+    let agent_id = uuid::Uuid::parse_str(agent_id)
+        .map_err(|_| GatewayError::NoRegistryEntry(agent_id.to_string()))?;
+    let request = GrantRequest {
+        agent_id,
+        billed_user: uuid::Uuid::parse_str(billed_user_id).ok(),
+        flow_id,
+        kind,
+        provider_hint: hint.provider,
+        model_hint: hint.model,
+    };
+    ctx.key_grants.grant_for(&request).await
+}
+
+/// The configuration a key grant gives this call, or `None` when no grant covers it and the call
+/// resolves on the caller's own configuration as it always has.
+///
+/// The model hint is the model the call names.
+async fn granted_config(
+    ctx: &LlmRouterCtx,
+    store: &dyn RegistryStore,
+    agent_id: &str,
+    billed_user_id: &str,
+    flow_id: Option<&str>,
+    hint: RequestHint<'_>,
+) -> Result<Option<crate::resolver::ResolvedConfig>, GatewayError> {
+    let answer = ask_key_grants(
+        ctx,
+        agent_id,
+        billed_user_id,
+        flow_id,
+        CallKind::Model,
+        hint,
+    )
+    .await?;
+    match answer {
+        GrantAnswer::NotGranted => Ok(None),
+        GrantAnswer::Granted(grant) => resolve_granted(store, agent_id, grant).await.map(Some),
+        GrantAnswer::Refused(refusal) => Err(GatewayError::GrantRefused(refusal)),
+    }
 }
 
 /// The text the salience gate and classifier score for an in-flow call: the end user's
@@ -1265,6 +1614,7 @@ struct StreamChatArgs<'a> {
     flow_id: Option<String>,
     attribution_source: Option<routing::attribution::AttributionSource>,
     platform_paid: bool,
+    key_grant: Option<GrantOnCall>,
     compress_metadata: Option<serde_json::Value>,
     /// The call's `gen_ai` span, kept alive for the stream's lifetime so the
     /// usage that only arrives in a terminal chunk can still be recorded on it.
@@ -1285,6 +1635,10 @@ struct StreamChatArgs<'a> {
     turn: Option<TurnStart>,
     /// The replay-eval attempt the stream's row is filed under (`crate::eval_tag`).
     eval_attempt: Option<String>,
+    /// Best-effort, log-only guardrail look at each chunk's text — see
+    /// [`crate::guardrail::ContentGuardrail::scan_stream_chunk`] for why a stream is not
+    /// redacted or blocked in place.
+    content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
 }
 
 /// Stream provider chunks back as OpenAI SSE: `data: <chunk>\n\n` … `data: [DONE]\n\n`.
@@ -1304,6 +1658,7 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
         flow_id,
         attribution_source,
         platform_paid,
+        key_grant,
         compress_metadata,
         span,
         brevity_metadata,
@@ -1313,11 +1668,16 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
         request_bytes,
         turn,
         eval_attempt,
+        content_guardrail,
     } = args;
     let state = Arc::new(Mutex::new(StreamState {
         reply: turn.is_some().then(StreamedReply::default),
         ..StreamState::default()
     }));
+    // What a failure inside the stream needs to tell the key's keeper, which outlives `ctx`.
+    let granted_key = key_grant
+        .as_ref()
+        .map(|grant| (ctx.key_grants.clone(), grant.reference, provider.clone()));
     let guard = UsageGuard {
         db: ctx.db.clone(),
         pricing: ctx.pricing.clone(),
@@ -1332,6 +1692,7 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
         flow_id,
         attribution_source,
         platform_paid,
+        key_grant,
         compress_metadata,
         brevity_metadata,
         compact_tools_metadata,
@@ -1372,6 +1733,14 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
                             reply.push(choice.delta.content.as_deref(), choice.delta.tool_calls.as_deref());
                         }
                     }
+                    // Log-only: a streamed reply is not redacted or blocked in place (see the
+                    // trait method's docs). Checked before the frame is rendered so a finding is
+                    // still recorded even though it changes nothing about what is sent.
+                    if let Some(text) = chunk.choices.first().and_then(|c| c.delta.content.as_deref())
+                        && !text.is_empty()
+                    {
+                        content_guardrail.scan_stream_chunk(text).await;
+                    }
                     for frame in renderer.render(chunk) {
                         yield Ok::<String, std::io::Error>(frame);
                     }
@@ -1382,6 +1751,10 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
                     tracing::error!(error = %e, "provider stream error");
                     state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failure =
                         Some(crate::providers::attempts::mid_stream_failure(&e));
+                    // The stream ends here whatever the provider said; only the key is told.
+                    if let Some((keys, reference, provider)) = &granted_key {
+                        replies::stream_failure(&**keys, *reference, provider, &e).await;
+                    }
                     break;
                 }
             }
@@ -1425,6 +1798,8 @@ struct UsageGuard {
     flow_id: Option<String>,
     attribution_source: Option<routing::attribution::AttributionSource>,
     platform_paid: bool,
+    /// Taken in `drop`, like the metadata blocks.
+    key_grant: Option<GrantOnCall>,
     /// Taken in `drop`, which runs exactly once.
     compress_metadata: Option<serde_json::Value>,
     brevity_metadata: Option<serde_json::Value>,
@@ -1447,6 +1822,7 @@ impl UsageGuard {
         let compact_tools_metadata = self.compact_tools_metadata.take();
         let routing_metadata = self.routing_metadata.take();
         let eval_attempt = self.eval_attempt.take();
+        let key_grant = self.key_grant.take();
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         record_span_usage(&self.span, st.usage.as_ref());
         record_tool_calls(&self.span, st.tool_call_indexes.len());
@@ -1474,6 +1850,7 @@ impl UsageGuard {
             flow_id: self.flow_id.clone(),
             attribution_source: self.attribution_source,
             platform_paid: self.platform_paid,
+            key_grant,
             compress_metadata,
             brevity_metadata,
             compact_tools_metadata,
@@ -1647,6 +2024,7 @@ mod tests {
                 request_bytes: None,
                 attribution_source: None,
                 platform_paid: true,
+                key_grant: None,
                 // This test covers span lifetime, not compression.
                 compress_metadata: None,
                 brevity_metadata: None,
@@ -1695,6 +2073,7 @@ mod tests {
                 request_bytes: None,
                 attribution_source: None,
                 platform_paid: true,
+                key_grant: None,
                 compress_metadata: None,
                 brevity_metadata: None,
                 compact_tools_metadata: None,
@@ -1739,6 +2118,7 @@ mod tests {
             request_bytes: Some(4000),
             attribution_source: None,
             platform_paid: true,
+            key_grant: None,
             compress_metadata: None,
             brevity_metadata: None,
             compact_tools_metadata: None,
@@ -1950,7 +2330,12 @@ mod tests {
     struct NoTiers;
     #[async_trait]
     impl routing::registry::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: routing::classifier::Tier) -> Option<String> {
+        async fn model_for(
+            &self,
+            _: &str,
+            _: routing::classifier::Tier,
+            _: bool,
+        ) -> Option<String> {
             None
         }
     }
@@ -1979,6 +2364,8 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
+            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
+            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -1988,7 +2375,9 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
+            key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
+            content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
     }
 
@@ -3131,6 +3520,7 @@ mod tests {
                     query: Some("hi".into()),
                     turn_ordinal: 1,
                     is_tool_continuation: false,
+                    needs_tools: false,
                 },
                 session,
             )
@@ -3330,6 +3720,7 @@ mod tests {
                     query: Some("hi".into()),
                     turn_ordinal: 1,
                     is_tool_continuation: false,
+                    needs_tools: false,
                 },
                 session,
             )
@@ -3423,6 +3814,7 @@ mod tests {
                 query: Some("hello".into()),
                 turn_ordinal: 2,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             Some(claims),
         )
@@ -3485,6 +3877,7 @@ mod tests {
                 query: Some("write a function that reverses a string".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -3539,6 +3932,7 @@ mod tests {
                 query: Some("write a function that reverses a string".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -3612,6 +4006,7 @@ mod tests {
                 query: Some("fix the bug".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -3816,6 +4211,7 @@ mod tests {
                 query: Some("write a function that reverses a string".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -3868,6 +4264,7 @@ mod tests {
                 query: Some("summarise the latest research".into()),
                 turn_ordinal: 1,
                 is_tool_continuation: false,
+                needs_tools: false,
             },
             None,
         )
@@ -4083,6 +4480,302 @@ mod tests {
         assert_eq!(block["name"], "get_weather");
         assert_eq!(block["input"], json!({"city": "Pune"}));
         assert_eq!(out["stop_reason"], "tool_use");
+    }
+    // ── the price gate on the call path ────────────────────────────────────
+
+    use crate::providers::dialect::ProviderDialect;
+    use crate::resolver::{CustomEndpoint, ResolvedConfig};
+    use crate::routing::price_gate::{GateMode, PriceGate, StaticAdmission};
+
+    fn gate(mode: GateMode, admitted: &[&str]) -> Arc<PriceGate> {
+        Arc::new(PriceGate::new(
+            Arc::new(StaticAdmission::admitting(admitted)),
+            mode,
+        ))
+    }
+
+    /// A destination on the custom provider `together-demo`, as the resolver leaves it.
+    fn custom_resolved(model: &str, fallbacks: &[&str]) -> ResolvedConfig {
+        ResolvedConfig {
+            provider: "together-demo".into(),
+            model: model.into(),
+            litellm_model: format!("together-demo/{model}"),
+            api_key: "provider-key".into(),
+            agent_id: String::new(),
+            fallback_models: fallbacks.iter().map(|entry| entry.to_string()).collect(),
+            temperature: None,
+            max_tokens: None,
+            has_llm_config: true,
+            pinned_model: None,
+            tier1_model: None,
+            tier2_model: None,
+            tier3_model: None,
+            platform_paid: true,
+            custom_endpoint: Some(CustomEndpoint {
+                base_url: "https://gw.example/v1".into(),
+                dialect: ProviderDialect::OpenAi,
+                public_only: false,
+            }),
+            is_coding_agent: false,
+            is_discovered_agent: false,
+            compress_enabled: false,
+            coding_integration: None,
+            key_grant: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_custom_model_without_a_trusted_price_is_refused() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["priced"]);
+
+        let mut resolved = custom_resolved("unpriced", &[]);
+        let error = apply_price_gate(&ctx, &mut resolved, &mut None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, GatewayError::BadRequest(text)
+            if text.contains("'unpriced'") && text.contains("'together-demo'")),
+            "{error:?}"
+        );
+        assert!(
+            apply_price_gate(&ctx, &mut custom_resolved("priced", &[]), &mut None)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_router_pick_without_a_trusted_price_falls_back_to_an_admitted_model() {
+        // An operator override or a config tier model is never filtered through the gate: when
+        // the router picks one the gate refuses, the configured model (queued first) answers.
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["configured"]);
+
+        let mut resolved = custom_resolved(
+            "override",
+            &["together-demo/unpriced", "together-demo/configured"],
+        );
+        let mut pick = Some("override".to_string());
+        apply_price_gate(&ctx, &mut resolved, &mut pick)
+            .await
+            .unwrap();
+
+        assert_eq!(resolved.model, "configured");
+        assert_eq!(resolved.litellm_model, "together-demo/configured");
+        assert!(
+            resolved.fallback_models.is_empty(),
+            "{:?}",
+            resolved.fallback_models
+        );
+        assert_eq!(pick, None, "the refused pick is not the model sent");
+    }
+
+    #[tokio::test]
+    async fn a_router_pick_without_a_trusted_price_and_no_admitted_fallback_is_refused() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &[]);
+
+        let mut resolved = custom_resolved("override", &["together-demo/unpriced"]);
+        let error = apply_price_gate(&ctx, &mut resolved, &mut Some("override".into()))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, GatewayError::BadRequest(text) if text.contains("'override'")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fallback_without_a_trusted_price_is_dropped_so_a_retry_cannot_land_on_it() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["priced", "also-priced"]);
+
+        let mut resolved = custom_resolved(
+            "priced",
+            &[
+                "also-priced",               // unprefixed: the primary's own provider
+                "together-demo/unpriced",    // prefixed with the primary's provider
+                "together-demo/also-priced", // likewise, but priced
+                "openai/gpt-4o-mini",        // another provider: not the gate's to judge
+            ],
+        );
+        apply_price_gate(&ctx, &mut resolved, &mut None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resolved.fallback_models,
+            [
+                "also-priced",
+                "together-demo/also-priced",
+                "openai/gpt-4o-mini"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_built_in_provider_never_consults_the_gate() {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &[]);
+
+        let mut resolved = ResolvedConfig {
+            provider: "openai".into(),
+            custom_endpoint: None,
+            ..custom_resolved("gpt-4o", &["gpt-4o-mini"])
+        };
+
+        apply_price_gate(&ctx, &mut resolved, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(resolved.fallback_models, ["gpt-4o-mini"]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_does_not_enforce_serves_every_model() {
+        for mode in [GateMode::Warn, GateMode::Off] {
+            let mut ctx = ctx_with("http://unused".into());
+            ctx.price_gate = gate(mode, &[]);
+
+            let mut resolved = custom_resolved("unpriced", &["together-demo/also-unpriced"]);
+
+            apply_price_gate(&ctx, &mut resolved, &mut None)
+                .await
+                .unwrap();
+            assert_eq!(resolved.fallback_models.len(), 1, "{mode:?}");
+        }
+    }
+
+    /// `Store`, with `together-demo` registered as a custom provider.
+    struct CustomStore(Store);
+
+    #[async_trait]
+    impl RegistryStore for CustomStore {
+        async fn fetch_llm_config(
+            &self,
+            id: Uuid,
+        ) -> Result<Option<AgentConfigResult>, sqlx::Error> {
+            self.0.fetch_llm_config(id).await
+        }
+        async fn fetch_agent_owner(&self, id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+            self.0.fetch_agent_owner(id).await
+        }
+        async fn fetch_user_secret(
+            &self,
+            owner: Uuid,
+            name: &str,
+        ) -> Result<Option<String>, sqlx::Error> {
+            self.0.fetch_user_secret(owner, name).await
+        }
+        async fn fetch_live_flow(
+            &self,
+            flow_id: &str,
+            agent: Uuid,
+            window_secs: i64,
+        ) -> Result<Option<routing::attribution::LiveFlow>, sqlx::Error> {
+            self.0.fetch_live_flow(flow_id, agent, window_secs).await
+        }
+        async fn fetch_custom_provider(
+            &self,
+            label: &str,
+            _: Option<Uuid>,
+        ) -> Result<Option<crate::resolver::CustomProvider>, sqlx::Error> {
+            Ok(
+                (label == "together-demo").then(|| crate::resolver::CustomProvider {
+                    base_url: "https://gw.example/v1".into(),
+                    dialect: ProviderDialect::OpenAi,
+                    api_key: "provider-key".into(),
+                    default_model: None,
+                    public_only: false,
+                }),
+            )
+        }
+        async fn fetch_org_embedding_default(
+            &self,
+        ) -> Result<Option<crate::resolver::OrgEmbeddingDefault>, sqlx::Error> {
+            self.0.fetch_org_embedding_default().await
+        }
+    }
+
+    fn together_config(model: &str, pinned: bool) -> LLMConfig {
+        LLMConfig {
+            provider: "together-demo".into(),
+            model: Some(model.into()),
+            fallback_models: vec![],
+            temperature: None,
+            max_tokens: None,
+            api_key_secret_name: None,
+            pinned,
+            pinned_model: pinned.then(|| model.to_string()),
+            tier1_model: None,
+            tier2_model: None,
+            tier3_model: None,
+            embedding_provider: None,
+            embedding_model: None,
+            embedding_api_key_secret_name: None,
+            embedding_model_override: false,
+        }
+    }
+
+    async fn route_to_together(
+        ctx: &LlmRouterCtx,
+        config: LLMConfig,
+    ) -> Result<RoutedRequest, GatewayError> {
+        let store = CustomStore(Store {
+            config: Some(config),
+            is_coding_agent: false,
+            is_discovered_agent: false,
+            compress_enabled: false,
+        });
+        resolve_routed_request(
+            ctx,
+            &store,
+            &auth_headers(&token()),
+            AGENT.into(),
+            OWNER.into(),
+            RequestHint {
+                provider: Some("openai"),
+                model: None,
+            },
+            RequestSignals {
+                query: Some("hello".into()),
+                turn_ordinal: 1,
+                is_tool_continuation: false,
+                needs_tools: false,
+            },
+            None,
+        )
+        .await
+    }
+
+    /// A context whose gate admits `priced-model` only. A fresh one per scenario: the config cache
+    /// would otherwise hand the second request the first one's agent config.
+    fn gated_ctx() -> LlmRouterCtx {
+        let mut ctx = ctx_with("http://unused".into());
+        ctx.price_gate = gate(GateMode::Enforce, &["priced-model"]);
+        ctx
+    }
+
+    /// The gate sits after routing, so it judges the model that will actually be called —
+    /// including an agent's own configured, even pinned, model.
+    #[tokio::test]
+    async fn a_routed_request_is_refused_when_its_final_model_has_no_trusted_price() {
+        let refused =
+            route_to_together(&gated_ctx(), together_config("unpriced-model", false)).await;
+        assert!(matches!(refused, Err(GatewayError::BadRequest(_))));
+
+        let pinned = route_to_together(&gated_ctx(), together_config("unpriced-model", true)).await;
+        assert!(
+            matches!(pinned, Err(GatewayError::BadRequest(_))),
+            "a pin is no exemption"
+        );
+
+        let served = route_to_together(&gated_ctx(), together_config("priced-model", false))
+            .await
+            .unwrap();
+        assert_eq!(served.resolved.model, "priced-model");
     }
 
     // ── cache markers: an agent's own markers reach the wire ──────────────────────────────

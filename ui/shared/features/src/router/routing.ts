@@ -15,7 +15,9 @@ import type { AgentRouting, AttachBody, LlmConfig, ProviderCatalog, RoutingConfi
 export { sourceLabel } from './format'
 
 /** Providers the router speaks natively (llm-router resolver `is_builtin_provider`). */
-const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'gemini', 'openrouter'] as const
+const BUILTIN_PROVIDERS = ['openai', 'anthropic', 'gemini', 'vertex', 'openrouter'] as const
+/** Built-ins a new config may pick: `vertex` runs on the server's own Google credentials, not a key a user saves. */
+const PICKABLE_BUILTINS = BUILTIN_PROVIDERS.filter((p) => p !== 'vertex')
 
 // ─── models, tiers and pins ─────────────────────────────────────────────────
 
@@ -38,7 +40,7 @@ export function configPin(c: RoutingConfig): string | null {
   return c.pinned_model || c.model || null
 }
 
-type SentenceKind = 'override' | 'pinned' | 'tiered' | 'single' | 'none'
+type SentenceKind = 'granted' | 'override' | 'pinned' | 'tiered' | 'single' | 'none'
 
 export interface Sentence {
   kind: SentenceKind
@@ -50,8 +52,16 @@ export interface Sentence {
   tiers: string[]
 }
 
+/** The key grant that covers an agent (`AgentRouting.granted`): it runs instead of any config or pin. */
+export type GrantedKey = NonNullable<AgentRouting['granted']>
+
 /** The one routing sentence rows, sheets and the agent card share (plan §4.7). */
-export function routingSentence(config: RoutingConfig | null, agentPin: string | null): Sentence {
+export function routingSentence(
+  config: RoutingConfig | null,
+  agentPin: string | null,
+  granted: GrantedKey | null = null,
+): Sentence {
+  if (granted) return one('granted', copy.provided(granted.provider, granted.model))
   if (agentPin) return one('override', copy.overridden(agentPin))
   if (!config) return one('none', copy.noConfig)
   const pin = configPin(config)
@@ -76,10 +86,15 @@ const one = (kind: SentenceKind, text: string): Sentence => ({
 
 // ─── keys and fallbacks ─────────────────────────────────────────────────────
 
-export type KeySource = { kind: 'user'; secret: string } | { kind: 'platform' }
+export type KeySource =
+  { kind: 'user'; secret: string } | { kind: 'platform' } | { kind: 'granted' }
 
-/** A config with a saved key pays with it; no config, or no key name, uses the platform key. */
-export function keySource(config: RoutingConfig | null): KeySource {
+/** A config with a saved key pays with it; no config, or no key name, uses the platform key; a grant pays instead of both. */
+export function keySource(
+  config: RoutingConfig | null,
+  granted: GrantedKey | null = null,
+): KeySource {
+  if (granted) return { kind: 'granted' }
   return config?.api_key_secret_name
     ? { kind: 'user', secret: config.api_key_secret_name }
     : { kind: 'platform' }
@@ -138,7 +153,7 @@ export function isRoutable(provider: string, customLabels: readonly string[]): b
 /** Providers a new config may use: built-ins plus custom labels. */
 export function pickableProviders(customLabels: readonly string[]): string[] {
   return [
-    ...BUILTIN_PROVIDERS,
+    ...PICKABLE_BUILTINS,
     ...customLabels.filter((l) => !(BUILTIN_PROVIDERS as readonly string[]).includes(l)),
   ]
 }
@@ -173,6 +188,10 @@ export interface Summary {
   defaultConfig: RoutingConfig | null
 }
 
+/** A row on a key grant has source 'none' but is not "not set up": its key is provided. */
+export const isNotSetUp = (r: RowRead) =>
+  r.state === 'ok' && r.routing.source === 'none' && !r.routing.granted
+
 export function summarize(rows: readonly RowRead[]): Summary {
   const unknown = rows.some((r) => r.state !== 'ok')
   const count = (source: AgentRouting['source']) => ({
@@ -184,7 +203,7 @@ export function summarize(rows: readonly RowRead[]): Summary {
     total: rows.length,
     attached: count('attached'),
     onDefault: count('owner-default'),
-    none: count('none'),
+    none: { n: rows.filter(isNotSetUp).length, atLeast: unknown },
     defaultConfig: def && def.state === 'ok' ? def.routing.llm_config : null,
   }
 }
@@ -205,7 +224,7 @@ export function affects(
   const ok = rows.flatMap((r) => (r.state === 'ok' ? [r.routing] : []))
   const attached = ok.filter((r) => r.source === 'attached' && r.llm_config_id === config.id).length
   const onDefault = ok.filter((r) => r.source === 'owner-default').length
-  const none = ok.filter((r) => r.source === 'none').length
+  const none = ok.filter((r) => r.source === 'none' && !r.granted).length
   const n =
     kind === 'edit'
       ? attached + (config.is_default ? onDefault : 0)
@@ -450,34 +469,6 @@ export function configWarnings(c: RoutingConfig, ctx: WarnContext): string[] {
     if (off) out.push(copy.notInCatalog)
   }
   return out
-}
-
-// ─── Your agents: which rows fold (plans/feat-llm-router.md §4.2 amendment, 2026-09-28) ─────────────────────────────
-
-export interface AgentGroups<T> {
-  /** Rows that need a look: attached, overridden, no config, failed or pending reads, and rows just changed. */
-  shown: T[]
-  /** Rows that just follow your default: folded into one summary row (empty when not folding). */
-  folded: T[]
-}
-
-/**
- * Split rows into the ones that stay visible and the ones on your default, which fold once there are `min` of them.
- * Nothing folds while a filter or a search narrows the list (the viewer asked for those rows), and a row changed on
- * this page stays visible so it doesn't vanish into the group after its save.
- */
-export function groupAgentRows<T extends { agent: { id: string }; read: RowRead }>(
-  rows: readonly T[],
-  opts: { narrowed: boolean; recent: ReadonlySet<string>; min: number },
-): AgentGroups<T> {
-  const plain = (r: T) =>
-    r.read.state === 'ok' &&
-    r.read.routing.source === 'owner-default' &&
-    !r.read.routing.pinned_model &&
-    !opts.recent.has(r.agent.id)
-  const folded = opts.narrowed ? [] : rows.filter(plain)
-  if (folded.length < opts.min) return { shown: [...rows], folded: [] }
-  return { shown: rows.filter((r) => !plain(r)), folded }
 }
 
 /** Case-insensitive name match for the agents search (display name or raw name). */

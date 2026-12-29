@@ -6,11 +6,23 @@ export interface Me {
   sub: string
   username: string
   is_superuser: boolean
+  /** The caller's workspace role (`users.role`). Absent on an older server. Not the dashboard's `role`, which means Nasiko staff. */
+  role?: string
+  /** Manages every user's agents, MCP servers and providers (a superuser, or an admin on a dedicated plane). Absent on an older server. */
+  manages_all_resources?: boolean
 }
+
+/** Whether the caller is a workspace admin (the creator included), as `AuthService::can_manage_users` decides. An older server without `role`: superuser only. */
+export const canManageUsers = (me: Me | undefined): boolean =>
+  !!me && (me.is_superuser || me.role === 'admin')
+
+/** Whether the caller manages other users' agents, MCP servers and providers. An older server without the field: superuser only. */
+export const managesAllResources = (me: Me | undefined): boolean =>
+  !!me && (me.manages_all_resources ?? me.is_superuser)
 
 const authKeys = { me: ['me'] as const }
 
-/** GET /api/me — returns the caller's claims ({sub, username, is_superuser}); 401 when not logged in. */
+/** GET /api/me — returns the caller's claims ({sub, username, is_superuser, role}); 401 when not logged in. */
 export const meQuery = queryOptions({
   queryKey: authKeys.me,
   queryFn: ({ signal }) => apiFetch<Me>('/api/me', { signal }),

@@ -2,8 +2,12 @@ import { z } from 'zod/mini'
 import { opt } from '@nasiko/ui/lib/search'
 
 // Here, not in logic.ts: the route's search schema loads with the shell, and logic.ts would come with it.
-/** `?view=`: the legacy module nav's scopes. Ownership scopes are custom servers only. */
-export const VIEWS = ['yours', 'shared', 'toolkits'] as const
+/**
+ * `?view=`: the legacy module nav's scopes. Ownership scopes are custom servers only; `external` is the platform's
+ * built-in vendor servers (Linear, Notion, …), which are nobody's "yours" and nobody's "shared". `managed` is every
+ * custom server a workspace manager manages (`?scope=managed`), offered only to them.
+ */
+export const VIEWS = ['yours', 'shared', 'external', 'toolkits', 'managed'] as const
 export type View = (typeof VIEWS)[number]
 export const TABS = ['all', 'available', 'connected'] as const
 export type Tab = (typeof TABS)[number]
@@ -14,6 +18,8 @@ export const catalogSearchSchema = z.object({
   q: opt(z.string().check(z.maxLength(200))),
   view: opt(z.enum(VIEWS)),
   tab: opt(z.enum(TABS)),
+  /** The open dialog: `?add=register` (Add a server) or `?add=upload` (Upload a server), so a link can open it. */
+  add: opt(z.enum(['register', 'upload'])),
 })
 export type CatalogSearch = z.infer<typeof catalogSearchSchema>
 

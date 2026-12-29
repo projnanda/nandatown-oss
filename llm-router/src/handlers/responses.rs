@@ -9,7 +9,7 @@ use std::time::Instant;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -22,6 +22,9 @@ use super::chat::{
 };
 use crate::LlmRouterCtx;
 use crate::error::GatewayError;
+use crate::granted::{self, WireFormat, replies};
+use crate::grants::{KeyFailure, KeyGrantRef, KeyGrants};
+use crate::guardrail::GuardrailOutcome;
 use crate::inbound::responses::{
     ResponsesRequest, ResponsesStreamRenderer, TerminalOutcome, parse_request, render_response,
 };
@@ -31,7 +34,11 @@ use crate::providers::{ProviderError, fallback, provider_for};
 use crate::resolver::{PgRegistry, RegistryStore, RequestHint};
 use crate::usage::{self, CallFailure, UsageRecord};
 
+// ponytail: a granted call's non-terminal event over this goes on unread and unreworded (an `error` event keeps the provider's words); a check on the event's first bytes would lift it.
 const MAX_INSPECTION_BYTES: usize = 1024 * 1024;
+/// What a terminal event may hold beyond the request it echoes: the response's own output (images
+/// included). With the body limit it bounds the event a granted call reads whole for its usage.
+const GRANTED_TERMINAL_MARGIN_BYTES: usize = 16 * 1024 * 1024;
 const TRANSLATION_HEADER: &str = "x-nasiko-responses-translation";
 const REQUEST_HEADERS: &[&str] = &[
     "x-codex-turn-state",
@@ -96,9 +103,23 @@ pub(crate) fn gateway_error_response(error: GatewayError) -> Response {
     } else {
         error.to_string()
     };
-    let mut response = responses_error(status, message, code);
+    let on = match &error {
+        GatewayError::GrantRefused(refusal) => Some(refusal.on),
+        _ => None,
+    };
+    let mut response = responses_error(status, message, code, on);
     if let Some(secs) = retry_after {
         crate::error::mark_allowance_spent(&mut response, secs);
+    }
+    if let GatewayError::GrantRefused(refusal) = &error {
+        crate::error::mark_grant_refused(&mut response, refusal);
+    }
+    if let GatewayError::GrantedProvider {
+        retry_after: Some(value),
+        ..
+    } = &error
+    {
+        response.headers_mut().insert(RETRY_AFTER, value.clone());
     }
     response
 }
@@ -152,6 +173,10 @@ async fn responses_core_as(
         turn_ordinal: user_turn_ordinal(body.get("input")),
         is_tool_continuation: is_tool_continuation(body.get("input")),
         query,
+        needs_tools: body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty()),
     };
     let mut routed = resolve_routed_request_scoped(
         ctx,
@@ -168,7 +193,42 @@ async fn responses_core_as(
         eval.as_ref(),
     )
     .await?;
+    if let Some(grant) = &routed.resolved.key_grant {
+        granted::check_fields(WireFormat::Responses, &body)?;
+        granted::apply_grant(
+            WireFormat::Responses,
+            &mut body,
+            grant,
+            &routed.resolved.model,
+        );
+    }
     routed.compression = compress_input(ctx, &routed, &mut body).await;
+
+    // ── content guardrail seam (request) ──────────────────────────────────────────────────
+    // One scan on the raw `input` array, before the native/translated split below: the native
+    // path forwards `body` untouched otherwise, and the translated path parses this same body
+    // via `parse_request` a few lines down — so scanning it here covers both.
+    match scan_responses_input(ctx, &mut body).await {
+        GuardrailOutcome::Pass => {}
+        GuardrailOutcome::Redacted(findings) => {
+            tracing::info!(
+                target: "nasiko::llm_router::guardrail",
+                agent_id = %routed.agent_id,
+                rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                "content guardrail: request redacted before dispatch"
+            );
+        }
+        GuardrailOutcome::Rejected(reason) => {
+            tracing::info!(
+                target: "nasiko::llm_router::guardrail",
+                agent_id = %routed.agent_id,
+                %reason,
+                "content guardrail: request rejected"
+            );
+            return Err(GatewayError::BadRequest(reason));
+        }
+    }
+
     let attempts = fallback::build_attempts(&routed.resolved, &ctx.cfg);
     let native_primary = routed.resolved.provider == "openai";
     let mut translated = if native_primary {
@@ -239,7 +299,7 @@ async fn responses_core_as(
         let status = upstream.status();
         if !status.is_success() {
             guard.fail_status(status.as_u16());
-            let response = passthrough_error(upstream).await?;
+            let response = passthrough_error(ctx, &attempt, upstream).await?;
             if matches!(status.as_u16(), 404 | 429) || status.is_server_error() {
                 last_response = Some(response);
                 continue;
@@ -248,7 +308,7 @@ async fn responses_core_as(
         }
         forget_unless_routed_model_answered(ctx, &routed, &attempt).await;
         let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
-        return if stream {
+        let response = if stream {
             guard.disarm();
             stream_response(
                 ctx,
@@ -271,6 +331,7 @@ async fn responses_core_as(
             )
             .await
         };
+        return response.map(|response| without_account_headers(response, &attempt));
     }
     last_response.map(Ok).unwrap_or_else(|| {
         Err(last_error.unwrap_or_else(|| GatewayError::Upstream("no Responses attempts".into())))
@@ -411,7 +472,7 @@ async fn translated_attempt(
                         continue;
                     }
                     guard.fail("provider", failure_of(&error), &error);
-                    return Err(classify_translated_error(error));
+                    return Err(translated_failure(ctx, attempt, error).await);
                 }
             }
         } else {
@@ -426,14 +487,43 @@ async fn translated_attempt(
                         cached_tokens: None,
                         reasoning_tokens: None,
                     });
-                    let value = render_response(chat, &attempt.model, &parsed.tool_kinds).map_err(
-                        |error| {
+                    let mut value = render_response(chat, &attempt.model, &parsed.tool_kinds)
+                        .map_err(|error| {
                             guard.fail("render", Some(CallFailure::new("parse", None)), &error);
                             classify_translated_error(ProviderError::Parse(error.to_string()))
-                        },
-                    )?;
+                        })?;
+
+                    // ── content guardrail seam (response, translated path) ───────────────────
+                    // Same scan as the native passthrough's `nonstream_response`, over the
+                    // Responses-shaped JSON this path rendered from the provider's own reply. A
+                    // rejected reply is still billed below: the provider answered and charged.
+                    let rejected = match scan_responses_output(ctx, &mut value).await {
+                        GuardrailOutcome::Pass => None,
+                        GuardrailOutcome::Redacted(findings) => {
+                            tracing::info!(
+                                target: "nasiko::llm_router::guardrail",
+                                agent_id = %routed.agent_id,
+                                rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                                "content guardrail: response redacted"
+                            );
+                            None
+                        }
+                        GuardrailOutcome::Rejected(reason) => {
+                            tracing::info!(
+                                target: "nasiko::llm_router::guardrail",
+                                agent_id = %routed.agent_id,
+                                %reason,
+                                "content guardrail: response rejected"
+                            );
+                            Some(reason)
+                        }
+                    };
+
                     let outcome = response_outcome(&value);
-                    let finish_reason = outcome.map(outcome_finish_reason).or(finish_reason);
+                    let finish_reason = match rejected {
+                        Some(_) => Some(crate::guardrail::REJECTED_FINISH_REASON.to_string()),
+                        None => outcome.map(outcome_finish_reason).or(finish_reason),
+                    };
                     guard.disarm();
                     log_response_usage(
                         ctx,
@@ -448,6 +538,11 @@ async fn translated_attempt(
                             request_bytes: Some(crate::brevity::estimated_bytes(&parsed.chat)),
                         },
                     );
+                    if let Some(reason) = rejected {
+                        return Err(TranslatedAttemptError::Configuration(
+                            GatewayError::BadRequest(reason),
+                        ));
+                    }
                     return Ok(mark_lossy(Json(value).into_response()));
                 }
                 Err(error) => {
@@ -461,7 +556,7 @@ async fn translated_attempt(
                         continue;
                     }
                     guard.fail("provider", failure_of(&error), &error);
-                    return Err(classify_translated_error(error));
+                    return Err(translated_failure(ctx, attempt, error).await);
                 }
             }
         }
@@ -481,6 +576,21 @@ async fn forget_unless_routed_model_answered(
         (&attempt.provider, &attempt.model),
     )
     .await;
+}
+
+/// A translated attempt's provider failure. A granted call has one attempt, so its failure is
+/// final: worded by the gateway, with the key marked when the answer was about it.
+async fn translated_failure(
+    ctx: &LlmRouterCtx,
+    attempt: &crate::resolver::ResolvedConfig,
+    error: ProviderError,
+) -> TranslatedAttemptError {
+    let Some(grant) = &attempt.key_grant else {
+        return classify_translated_error(error);
+    };
+    let reworded =
+        replies::granted_error(&*ctx.key_grants, grant.reference, &attempt.provider, error).await;
+    TranslatedAttemptError::Terminal(Box::new(mark_lossy(gateway_error_response(reworded))))
 }
 
 fn classify_translated_error(error: ProviderError) -> TranslatedAttemptError {
@@ -505,6 +615,7 @@ fn classify_translated_error(error: ProviderError) -> TranslatedAttemptError {
         } else {
             "upstream_error"
         },
+        None,
     ))))
 }
 
@@ -530,6 +641,15 @@ fn translated_stream_response(
         state: Arc::clone(&usage_state),
     };
     let model = attempt.model.clone();
+    let content_guardrail = ctx.content_guardrail.clone();
+    // What a failure inside the stream needs to tell the key's keeper, which outlives `ctx`.
+    let granted_key = attempt.key_grant.as_ref().map(|grant| {
+        (
+            ctx.key_grants.clone(),
+            grant.reference,
+            attempt.provider.clone(),
+        )
+    });
     let mut renderer = ResponsesStreamRenderer::new(model.clone(), parsed.tool_kinds.clone());
     let stream = async_stream::stream! {
         let _guard = guard;
@@ -549,6 +669,13 @@ fn translated_stream_response(
                     if let Some(reason) = chunk.choices.first().and_then(|choice| choice.finish_reason.clone()) {
                         usage_state.lock().unwrap_or_else(|error| error.into_inner()).finish_reason = Some(reason);
                     }
+                    // Log-only: a streamed reply is not redacted or blocked in place (see
+                    // `ContentGuardrail::scan_stream_chunk`'s docs).
+                    if let Some(text) = chunk.choices.first().and_then(|c| c.delta.content.as_deref())
+                        && !text.is_empty()
+                    {
+                        content_guardrail.scan_stream_chunk(text).await;
+                    }
                     for frame in renderer.render(chunk) { yield Ok(frame); }
                 }
                 Err(error) => {
@@ -557,7 +684,14 @@ fn translated_stream_response(
                         state.finish_reason = Some("failed:stream".into());
                         state.failure = Some(mid_stream_failure(&error));
                     }
-                    for frame in renderer.fail(error.to_string()) { yield Ok(frame); }
+                    // On a granted call the client reads the gateway's words, not the provider's.
+                    let message = match &granted_key {
+                        Some((keys, reference, provider)) => {
+                            replies::stream_failure(&**keys, *reference, provider, &error).await.to_string()
+                        }
+                        None => error.to_string(),
+                    };
+                    for frame in renderer.fail(message) { yield Ok(frame); }
                     return;
                 }
             }
@@ -599,6 +733,81 @@ fn forward_request_headers(
     request
 }
 
+/// Collects one Responses `input`/`output` item's text — whichever of `content` (a conversation
+/// message item) or `output` (a tool-result item) it carries, as a bare string or as the
+/// `"text"` of each part.
+fn item_text_slots<'a>(item: &'a mut Value, slots: &mut Vec<&'a mut String>) {
+    let Some(fields) = item.as_object_mut() else {
+        return;
+    };
+    for (key, field) in fields.iter_mut() {
+        if key != "content" && key != "output" {
+            continue;
+        }
+        match field {
+            Value::String(text) => slots.push(text),
+            Value::Array(parts) => {
+                for part in parts.iter_mut() {
+                    if let Some(Value::String(text)) = part.get_mut("text") {
+                        slots.push(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scans every collected string as one batch — one policy read per request, not per fragment
+/// — and writes the (possibly redacted) results back in place.
+async fn scan_text_slots(ctx: &LlmRouterCtx, slots: Vec<&mut String>) -> GuardrailOutcome {
+    if slots.is_empty() {
+        return GuardrailOutcome::Pass;
+    }
+    let mut texts: Vec<String> = slots.iter().map(|text| (**text).clone()).collect();
+    let outcome = ctx.content_guardrail.scan_texts(&mut texts).await;
+    for (slot, text) in slots.into_iter().zip(texts) {
+        *slot = text;
+    }
+    outcome
+}
+
+/// Request-side content-guardrail scan over the Responses `instructions` and `input` (a bare
+/// string or an array of items). Run once, before the native/translated split, so both paths
+/// are covered by one scan.
+async fn scan_responses_input(ctx: &LlmRouterCtx, body: &mut Value) -> GuardrailOutcome {
+    let Some(fields) = body.as_object_mut() else {
+        return GuardrailOutcome::Pass;
+    };
+    let mut slots = Vec::new();
+    for (key, field) in fields.iter_mut() {
+        match (key.as_str(), field) {
+            ("instructions" | "input", Value::String(text)) => slots.push(text),
+            ("input", Value::Array(items)) => {
+                for item in items.iter_mut() {
+                    item_text_slots(item, &mut slots);
+                }
+            }
+            _ => {}
+        }
+    }
+    scan_text_slots(ctx, slots).await
+}
+
+/// Response-side content-guardrail scan over the Responses `output` array — the final
+/// Responses-shaped JSON, whether rendered natively by OpenAI or translated from another
+/// provider's reply.
+async fn scan_responses_output(ctx: &LlmRouterCtx, value: &mut Value) -> GuardrailOutcome {
+    let Some(items) = value.get_mut("output").and_then(Value::as_array_mut) else {
+        return GuardrailOutcome::Pass;
+    };
+    let mut slots = Vec::new();
+    for item in items.iter_mut() {
+        item_text_slots(item, &mut slots);
+    }
+    scan_text_slots(ctx, slots).await
+}
+
 async fn nonstream_response(
     ctx: &LlmRouterCtx,
     upstream: reqwest::Response,
@@ -620,12 +829,14 @@ async fn nonstream_response(
             return Err(GatewayError::Upstream(error.to_string()));
         }
     };
-    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let mut parsed = serde_json::from_slice::<Value>(&bytes).ok();
     let details = parsed
         .as_ref()
         .and_then(|value| response_usage(value.get("usage")));
     let outcome = parsed.as_ref().and_then(response_outcome);
     let request_bytes = guard.request_bytes();
+    // Captured before `routed` moves into `log_response_usage` below.
+    let agent_id = routed.agent_id.clone();
     guard.disarm();
     log_response_usage(
         ctx,
@@ -640,7 +851,42 @@ async fn nonstream_response(
             request_bytes,
         },
     );
-    build_success_response(status, &headers, Body::from(bytes))
+
+    // ── content guardrail seam (response, native passthrough) ────────────────────────────
+    // The provider already answered — accounted for above — so this only decides what reaches
+    // the caller. `parsed` was already built for usage extraction above, so scanning it here
+    // costs no extra parse; only a real match pays for re-serializing the body.
+    let body = match parsed.as_mut() {
+        Some(value) => match scan_responses_output(ctx, value).await {
+            GuardrailOutcome::Pass => Body::from(bytes),
+            GuardrailOutcome::Redacted(findings) => {
+                tracing::info!(
+                    target: "nasiko::llm_router::guardrail",
+                    %agent_id,
+                    rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                    "content guardrail: response redacted"
+                );
+                match serde_json::to_vec(value) {
+                    Ok(redacted) => Body::from(redacted),
+                    Err(error) => {
+                        tracing::error!(%error, "content guardrail: failed to re-serialize a redacted Responses reply; forwarding it unredacted");
+                        Body::from(bytes)
+                    }
+                }
+            }
+            GuardrailOutcome::Rejected(reason) => {
+                tracing::info!(
+                    target: "nasiko::llm_router::guardrail",
+                    %agent_id,
+                    %reason,
+                    "content guardrail: response rejected"
+                );
+                return Err(GatewayError::BadRequest(reason));
+            }
+        },
+        None => Body::from(bytes),
+    };
+    build_success_response(status, &headers, body)
 }
 
 fn stream_response(
@@ -657,6 +903,12 @@ fn stream_response(
         request_bytes,
         ..Default::default()
     }));
+    // The provider's own words about its account must not reach the caller, so a granted call's
+    // events are held until whole and sent on reworded (`SseInspector::granted`).
+    let granted_key = attempt
+        .key_grant
+        .as_ref()
+        .map(|grant| (ctx.key_grants.clone(), grant.reference));
     let guard = ResponsesUsageGuard {
         ctx: ctx.clone(),
         routed: Some((routed, attempt)),
@@ -664,15 +916,30 @@ fn stream_response(
         state: Arc::clone(&state),
     };
     let bytes = upstream.bytes_stream();
+    let terminal_event_limit = ctx
+        .cfg
+        .max_body_bytes
+        .saturating_add(GRANTED_TERMINAL_MARGIN_BYTES);
+    let content_guardrail = ctx.content_guardrail.clone();
     let stream = async_stream::stream! {
         let _guard = guard;
-        let mut inspector = SseInspector::new(Arc::clone(&state));
+        let mut inspector = match granted_key {
+            Some(_) => SseInspector::granted(Arc::clone(&state), content_guardrail, terminal_event_limit),
+            None => SseInspector::new(Arc::clone(&state), content_guardrail),
+        };
         futures::pin_mut!(bytes);
         while let Some(next) = bytes.next().await {
             match next {
                 Ok(chunk) => {
-                    inspector.push(&chunk);
-                    yield Ok::<Bytes, std::io::Error>(chunk);
+                    inspector.push(&chunk).await;
+                    match &granted_key {
+                        None => yield Ok::<Bytes, std::io::Error>(chunk),
+                        Some(granted) => {
+                            if let Some(events) = released_events(&mut inspector, granted).await {
+                                yield Ok(events);
+                            }
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "Responses upstream stream failed midstream");
@@ -683,9 +950,36 @@ fn stream_response(
                 }
             }
         }
-        inspector.finish();
+        inspector.finish().await;
+        if let Some(granted) = &granted_key
+            && let Some(events) = released_events(&mut inspector, granted).await
+        {
+            yield Ok(events);
+        }
+        if let Some((_, reference)) = &granted_key {
+            let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A call that did not fail has usage; without it no budget counts the call.
+            if state.details.is_none() && state.failure.is_none() {
+                tracing::error!(
+                    ?reference,
+                    "a granted call's usage was not read, so no budget counts it"
+                );
+            }
+        }
     };
     build_success_response(status, &headers, Body::from_stream(stream))
+}
+
+/// What a granted call's stream sends next. The key is marked before the event that says
+/// something about it goes out, as on the translated route.
+async fn released_events(
+    inspector: &mut SseInspector,
+    (keys, reference): &(Arc<dyn KeyGrants>, KeyGrantRef),
+) -> Option<Bytes> {
+    if let Some(failure) = inspector.take_key_failure() {
+        keys.key_failed(*reference, failure).await;
+    }
+    inspector.take_held()
 }
 
 fn build_success_response(
@@ -705,21 +999,53 @@ fn build_success_response(
     })
 }
 
-async fn passthrough_error(upstream: reqwest::Response) -> Result<Response, GatewayError> {
+/// The provider's refusal as the caller gets it. On a granted call it is the gateway's own reply
+/// when the provider's concerns the account (and the key is marked if it was about the key),
+/// and the provider's when it describes only the request.
+async fn passthrough_error(
+    ctx: &LlmRouterCtx,
+    attempt: &crate::resolver::ResolvedConfig,
+    upstream: reqwest::Response,
+) -> Result<Response, GatewayError> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let headers = upstream.headers().clone();
     let bytes = upstream.bytes().await.map_err(|error| {
         GatewayError::Upstream(format!("failed to read upstream error: {error}"))
     })?;
+    if let Some(grant) = &attempt.key_grant
+        && let Some(error) = replies::reply(
+            &attempt.provider,
+            status.as_u16(),
+            &headers,
+            &String::from_utf8_lossy(&bytes),
+        )
+    {
+        replies::mark_failed_key(&*ctx.key_grants, grant.reference, &error).await;
+        return Ok(gateway_error_response(error));
+    }
     let mut response = Response::builder().status(status);
     if let Some(content_type) = headers.get(CONTENT_TYPE) {
         response = response.header(CONTENT_TYPE, content_type);
     }
     response = copy_response_headers(response, &headers);
-    response.body(Body::from(bytes)).map_err(|error| {
-        GatewayError::Internal(format!("failed to proxy upstream error response: {error}"))
-    })
+    response
+        .body(Body::from(bytes))
+        .map(|response| without_account_headers(response, attempt))
+        .map_err(|error| {
+            GatewayError::Internal(format!("failed to proxy upstream error response: {error}"))
+        })
+}
+
+/// A reply to a granted call carries none of the provider's account headers.
+fn without_account_headers(
+    mut response: Response,
+    attempt: &crate::resolver::ResolvedConfig,
+) -> Response {
+    if attempt.key_grant.is_some() {
+        replies::strip_account_headers(response.headers_mut());
+    }
+    response
 }
 
 fn copy_response_headers(
@@ -747,21 +1073,81 @@ struct SseInspector {
     oversized: bool,
     separator_tail: Vec<u8>,
     state: Arc<Mutex<ResponseStreamState>>,
+    content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
+    /// On a granted call, the events the stream may send next: each whole event, reworded when it
+    /// carries the provider's failure. `None` leaves the chunks to be sent as they came.
+    held: Option<Vec<u8>>,
+    /// What a failure event said about the key, until the stream takes it.
+    key_failure: Option<KeyFailure>,
+    /// The size past which the event being read is skipped: `MAX_INSPECTION_BYTES`, or
+    /// `terminal_limit` once the event opens as a terminal one.
+    limit: usize,
+    /// How large a terminal event may be and still be read for its usage. A granted call raises
+    /// it, since its terminal event echoes the request; any other call's stays at the limit above.
+    terminal_limit: usize,
 }
 
 impl SseInspector {
-    fn new(state: Arc<Mutex<ResponseStreamState>>) -> Self {
+    fn new(
+        state: Arc<Mutex<ResponseStreamState>>,
+        content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
+    ) -> Self {
         Self {
             event: Vec::new(),
             oversized: false,
             separator_tail: Vec::new(),
             state,
+            content_guardrail,
+            held: None,
+            key_failure: None,
+            limit: MAX_INSPECTION_BYTES,
+            terminal_limit: MAX_INSPECTION_BYTES,
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    fn granted(
+        state: Arc<Mutex<ResponseStreamState>>,
+        content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
+        terminal_limit: usize,
+    ) -> Self {
+        Self {
+            held: Some(Vec::new()),
+            terminal_limit,
+            ..Self::new(state, content_guardrail)
+        }
+    }
+
+    fn take_held(&mut self) -> Option<Bytes> {
+        let held = self.held.as_mut().filter(|held| !held.is_empty())?;
+        Some(Bytes::from(std::mem::take(held)))
+    }
+
+    fn take_key_failure(&mut self) -> Option<KeyFailure> {
+        self.key_failure.take()
+    }
+
+    /// Moves the event just read, and the separator that ended it, to `held`.
+    fn hold_event(&mut self, separator: &[u8]) {
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        match reword_failure(&self.event) {
+            Some((event, key_failure)) => {
+                held.extend_from_slice(&event);
+                self.key_failure = key_failure.or(self.key_failure);
+            }
+            None => held.extend_from_slice(&self.event),
+        }
+        held.extend_from_slice(separator);
+    }
+
+    async fn push(&mut self, chunk: &[u8]) {
         for &byte in chunk {
             if self.oversized {
+                // An event over the limit is not read, so a granted call sends it on as it is.
+                if let Some(held) = &mut self.held {
+                    held.push(byte);
+                }
                 self.separator_tail.push(byte);
                 if separator_len_at_end(&self.separator_tail).is_some() {
                     self.oversized = false;
@@ -774,28 +1160,54 @@ impl SseInspector {
 
             self.event.push(byte);
             if let Some(separator_len) = separator_len_at_end(&self.event) {
-                self.event.truncate(self.event.len() - separator_len);
-                inspect_event(&self.event, &self.state);
+                let separator = self.event.split_off(self.event.len() - separator_len);
+                inspect_event(&self.event, &self.state, &self.content_guardrail).await;
+                self.hold_event(&separator);
                 self.event.clear();
-            } else if self.event.len() > MAX_INSPECTION_BYTES {
+                self.limit = MAX_INSPECTION_BYTES;
+            } else if self.event.len() > self.limit {
+                if self.limit < self.terminal_limit && opens_terminal_event(&self.event) {
+                    self.limit = self.terminal_limit;
+                    continue;
+                }
                 tracing::warn!(
-                    limit = MAX_INSPECTION_BYTES,
+                    limit = self.limit,
                     "Responses SSE event exceeded inspection limit; skipping event"
                 );
                 let keep_from = self.event.len().saturating_sub(3);
                 self.separator_tail
                     .extend_from_slice(&self.event[keep_from..]);
+                if let Some(held) = &mut self.held {
+                    held.append(&mut self.event);
+                }
                 self.event.clear();
+                self.limit = MAX_INSPECTION_BYTES;
                 self.oversized = true;
             }
         }
     }
 
-    fn finish(&mut self) {
+    async fn finish(&mut self) {
         if !self.oversized && !self.event.is_empty() {
-            inspect_event(&self.event, &self.state);
+            inspect_event(&self.event, &self.state, &self.content_guardrail).await;
+            self.hold_event(&[]);
         }
     }
+}
+
+/// Whether the event being read opens as a terminal one, judged from its first line: the
+/// `event:` the provider names it by, or else the `type` its data opens with.
+fn opens_terminal_event(event: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&event[..event.len().min(128)]);
+    let line = head.lines().next().unwrap_or_default();
+    let kind = match line.strip_prefix("event:") {
+        Some(name) => Some(name.trim()),
+        None => line
+            .strip_prefix("data:")
+            .and_then(|data| data.trim_start().strip_prefix("{\"type\":\""))
+            .and_then(|rest| rest.split('"').next()),
+    };
+    terminal_event_outcome(kind).is_some()
 }
 
 fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
@@ -808,20 +1220,72 @@ fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
     }
 }
 
-fn inspect_event(event: &[u8], state: &Arc<Mutex<ResponseStreamState>>) {
-    let text = String::from_utf8_lossy(event);
+/// The JSON an SSE event carries in its `data:` lines.
+fn event_data(text: &str) -> Option<Value> {
     let data = text
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
         .collect::<Vec<_>>()
         .join("\n");
     if data.is_empty() {
-        return;
+        return None;
     }
-    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+    serde_json::from_str(&data).ok()
+}
+
+/// A native stream's `response.failed` or `error` event with the provider's error replaced by the
+/// gateway's, and what the provider's error said about the key. `None` for any other event, and
+/// for a failure event with no error to replace.
+fn reword_failure(event: &[u8]) -> Option<(Vec<u8>, Option<KeyFailure>)> {
+    let text = String::from_utf8_lossy(event);
+    let mut value = event_data(&text)?;
+    // `response.failed` holds its error in the response; `error` holds it flat, or under `error`.
+    let at = match value.get("type")?.as_str()? {
+        "response.failed" => "/response/error",
+        "error" if value.get("error").is_some_and(|error| !error.is_null()) => "/error",
+        "error" => "",
+        _ => return None,
+    };
+    let code = value.pointer(&format!("{at}/code")).and_then(Value::as_str);
+    let reply = replies::stream_event_reply(code);
+    let words = match code {
+        Some(replies::CONTEXT_LENGTH_EXCEEDED) => {
+            json!({"code": replies::CONTEXT_LENGTH_EXCEEDED, "message": replies::CONTEXT_TOO_LONG})
+        }
+        _ => json!({"code": error_code(&reply), "message": reply.to_string()}),
+    };
+    if at.is_empty() {
+        value.as_object_mut()?.extend(words.as_object()?.clone());
+    } else {
+        *value.pointer_mut(at)? = words;
+    }
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("data:"))
+        .collect();
+    let data = format!("data: {value}");
+    lines.push(&data);
+    Some((lines.join("\n").into_bytes(), reply.key_failure()))
+}
+
+async fn inspect_event(
+    event: &[u8],
+    state: &Arc<Mutex<ResponseStreamState>>,
+    content_guardrail: &Arc<dyn crate::guardrail::ContentGuardrail>,
+) {
+    let Some(value) = event_data(&String::from_utf8_lossy(event)) else {
         return;
     };
-    let Some(outcome) = terminal_event_outcome(value.get("type").and_then(Value::as_str)) else {
+    let kind = value.get("type").and_then(Value::as_str);
+    // Log-only, like the translated path's `scan_stream_chunk` — a streamed reply is never
+    // redacted or blocked in place (see `ContentGuardrail::scan_stream_chunk`'s docs).
+    if kind == Some("response.output_text.delta")
+        && let Some(delta) = value.get("delta").and_then(Value::as_str)
+        && !delta.is_empty()
+    {
+        content_guardrail.scan_stream_chunk(delta).await;
+    }
+    let Some(outcome) = terminal_event_outcome(kind) else {
         return;
     };
     let details = value
@@ -962,6 +1426,7 @@ impl AttemptGuard {
                 flow_id: routed.flow_id.clone(),
                 attribution_source: routed.attribution_source,
                 platform_paid: attempt.platform_paid,
+                key_grant: attempt.key_grant.clone(),
                 // Compressed once before any attempt (`compress_input`).
                 compress_metadata: routed.compression.metadata.clone(),
                 // /v1/responses does not share chat_core, so IP-2 never runs here (PRD §9).
@@ -1067,6 +1532,7 @@ fn log_response_usage(
             flow_id: routed.flow_id,
             attribution_source: routed.attribution_source,
             platform_paid: attempt.platform_paid,
+            key_grant: attempt.key_grant.clone(),
             compress_metadata: routed.compression.metadata,
             brevity_metadata: None,
             compact_tools_metadata: None,
@@ -1149,9 +1615,23 @@ fn error_code(error: &GatewayError) -> &'static str {
         | GatewayError::SecretNotFound(_)
         | GatewayError::SecretUnreadable(_)
         | GatewayError::NoApiKey { .. }
-        | GatewayError::NoSharedUserConfig => "routing_configuration_error",
+        | GatewayError::NoSharedUserConfig
+        | GatewayError::KeyRejected(_) => "routing_configuration_error",
+        GatewayError::GrantRefused(refusal) => refusal.code,
+        GatewayError::NotAvailableOnGrantedKey(_) => crate::error::NOT_AVAILABLE_ON_GRANTED_KEY,
         GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
-        GatewayError::Upstream(_) | GatewayError::UpstreamTimeout(_) => "upstream_error",
+        GatewayError::GrantedProvider {
+            key_failure: Some(failure),
+            ..
+        } => crate::error::key_failure_code(*failure),
+        GatewayError::GrantedProvider { status, .. }
+            if *status == StatusCode::TOO_MANY_REQUESTS =>
+        {
+            "rate_limit_exceeded"
+        }
+        GatewayError::Upstream(_)
+        | GatewayError::UpstreamTimeout(_)
+        | GatewayError::GrantedProvider { .. } => "upstream_error",
         GatewayError::Provider { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS => {
             "rate_limit_exceeded"
         }
@@ -1164,25 +1644,31 @@ fn error_code(error: &GatewayError) -> &'static str {
     }
 }
 
-fn responses_error(status: StatusCode, message: String, code: &'static str) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message,
-                "type": if status == StatusCode::UNAUTHORIZED {
-                    "authentication_error"
-                } else if status.is_server_error() {
-                    "server_error"
-                } else {
-                    "invalid_request_error"
-                },
-                "param": Value::Null,
-                "code": code,
-            }
-        })),
-    )
-        .into_response()
+/// `on` is set only by a key grant's refusal ([`GatewayError::GrantRefused`]): whose grant it is.
+fn responses_error(
+    status: StatusCode,
+    message: String,
+    code: &'static str,
+    on: Option<&'static str>,
+) -> Response {
+    let mut body = json!({
+        "error": {
+            "message": message,
+            "type": if status == StatusCode::UNAUTHORIZED {
+                "authentication_error"
+            } else if status.is_server_error() {
+                "server_error"
+            } else {
+                "invalid_request_error"
+            },
+            "param": Value::Null,
+            "code": code,
+        }
+    });
+    if let Some(on) = on {
+        body["error"]["on"] = json!(on);
+    }
+    (status, Json(body)).into_response()
 }
 
 #[cfg(test)]
@@ -1211,7 +1697,7 @@ mod tests {
 
     #[async_trait]
     impl crate::routing::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: crate::routing::Tier) -> Option<String> {
+        async fn model_for(&self, _: &str, _: crate::routing::Tier, _: bool) -> Option<String> {
             None
         }
     }
@@ -1320,6 +1806,8 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
+            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
+            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -1329,7 +1817,9 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
+            key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
+            content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
     }
 
@@ -1372,6 +1862,41 @@ mod tests {
         assert_eq!(value["error"]["message"], "Internal server error");
         assert_eq!(value["error"]["type"], "server_error");
         assert_eq!(value["error"]["code"], "internal_error");
+    }
+
+    #[tokio::test]
+    async fn a_grant_refusal_is_a_403_with_code_and_on_and_is_marked() {
+        let response =
+            gateway_error_response(GatewayError::GrantRefused(crate::grants::GrantRefusal {
+                code: "key_paused",
+                on: "caller",
+                message: "your access is paused".into(),
+            }));
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<crate::error::GrantRefusedMark>(),
+            Some(&crate::error::GrantRefusedMark {
+                code: "key_paused",
+                on: "caller"
+            })
+        );
+        let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(value["error"]["code"], "key_paused");
+        assert_eq!(value["error"]["on"], "caller");
+        assert_eq!(value["error"]["message"], "your access is paused");
+
+        // No other error carries `on`.
+        let other = gateway_error_response(GatewayError::Forbidden("no flow".into()));
+        assert!(
+            other
+                .extensions()
+                .get::<crate::error::GrantRefusedMark>()
+                .is_none()
+        );
+        let value: Value = serde_json::from_slice(&body(other).await).unwrap();
+        assert!(value["error"].get("on").is_none(), "{value}");
     }
 
     #[tokio::test]
@@ -1787,6 +2312,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         };
         let routed = RoutedRequest {
             agent_id: AGENT.into(),
@@ -1795,6 +2321,7 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2194,24 +2721,27 @@ mod tests {
         assert_eq!(body(response).await, sse.as_bytes());
     }
 
-    #[test]
-    fn oversized_sse_event_is_skipped_and_later_completion_is_inspected() {
+    #[tokio::test]
+    async fn oversized_sse_event_is_skipped_and_later_completion_is_inspected() {
         let state = Arc::new(Mutex::new(ResponseStreamState::default()));
-        let mut inspector = SseInspector::new(Arc::clone(&state));
+        let mut inspector =
+            SseInspector::new(Arc::clone(&state), Arc::new(crate::guardrail::NoGuardrail));
         let oversized = format!("data: {}", "x".repeat(MAX_INSPECTION_BYTES + 1));
         for chunk in oversized.as_bytes().chunks(8191) {
-            inspector.push(chunk);
+            inspector.push(chunk).await;
             assert!(inspector.event.len() <= MAX_INSPECTION_BYTES);
             assert!(inspector.separator_tail.len() <= 3);
         }
-        inspector.push(b"\r\n");
-        inspector.push(b"\r");
-        inspector.push(b"\n");
-        inspector.push(
-            b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n",
-        );
-        inspector.push(b"\n");
-        inspector.finish();
+        inspector.push(b"\r\n").await;
+        inspector.push(b"\r").await;
+        inspector.push(b"\n").await;
+        inspector
+            .push(
+                b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n",
+            )
+            .await;
+        inspector.push(b"\n").await;
+        inspector.finish().await;
 
         let usage = state
             .lock()
@@ -2249,21 +2779,25 @@ mod tests {
         assert_eq!(latest_user_text(Some(&only_reminder)), None);
     }
 
-    #[test]
-    fn inspector_accounts_for_all_terminal_outcomes() {
+    #[tokio::test]
+    async fn inspector_accounts_for_all_terminal_outcomes() {
         for (event, expected) in [
             ("response.completed", "completed"),
             ("response.incomplete", "incomplete"),
             ("response.failed", "failed:response"),
         ] {
             let state = Arc::new(Mutex::new(ResponseStreamState::default()));
+            let content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail> =
+                Arc::new(crate::guardrail::NoGuardrail);
             inspect_event(
                 format!(
                     "data: {{\"type\":\"{event}\",\"response\":{{\"usage\":{{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}}}}"
                 )
                 .as_bytes(),
                 &state,
-            );
+                &content_guardrail,
+            )
+            .await;
             let state = state.lock().unwrap_or_else(|error| error.into_inner());
             assert_eq!(state.finish_reason.as_deref(), Some(expected));
             assert_eq!(state.details.as_ref().unwrap().usage.total_tokens, Some(3));
@@ -2296,10 +2830,12 @@ mod tests {
                 coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
+                key_grant: None,
             },
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2349,10 +2885,12 @@ mod tests {
                 coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
+                key_grant: None,
             },
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2372,5 +2910,55 @@ mod tests {
         guard.fail("routing", None, &"no provider");
         assert!(guard.record.as_ref().unwrap().failure.is_none());
         guard.disarm();
+    }
+
+    /// Upper-cases every text it is handed and counts its batches.
+    #[derive(Default)]
+    struct CountingUpper(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl crate::guardrail::ContentGuardrail for CountingUpper {
+        async fn scan_texts(&self, texts: &mut Vec<String>) -> GuardrailOutcome {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for text in texts.iter_mut() {
+                *text = text.to_uppercase();
+            }
+            GuardrailOutcome::Pass
+        }
+    }
+
+    fn guarded_ctx(guardrail: Arc<CountingUpper>) -> LlmRouterCtx {
+        LlmRouterCtx {
+            content_guardrail: guardrail,
+            ..ctx("http://127.0.0.1:1".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_input_scan_covers_a_string_input_and_instructions() {
+        let guardrail = Arc::new(CountingUpper::default());
+        let ctx = guarded_ctx(Arc::clone(&guardrail));
+        let mut body = json!({"model": "gpt-4o", "instructions": "be brief", "input": "my ssn"});
+        scan_responses_input(&ctx, &mut body).await;
+        assert_eq!(body["instructions"], json!("BE BRIEF"));
+        assert_eq!(body["input"], json!("MY SSN"));
+        assert_eq!(body["model"], json!("gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn responses_input_scan_is_one_batch_for_every_item() {
+        let guardrail = Arc::new(CountingUpper::default());
+        let ctx = guarded_ctx(Arc::clone(&guardrail));
+        let mut body = json!({"input": [
+            {"role": "user", "content": "one"},
+            {"role": "user", "content": [{"type": "input_text", "text": "two"}]},
+            {"type": "function_call_output", "call_id": "c", "output": "three"},
+        ]});
+        scan_responses_input(&ctx, &mut body).await;
+        assert_eq!(guardrail.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(body["input"][0]["content"], json!("ONE"));
+        assert_eq!(body["input"][1]["content"][0]["text"], json!("TWO"));
+        assert_eq!(body["input"][2]["output"], json!("THREE"));
+        assert_eq!(body["input"][2]["call_id"], json!("c"));
     }
 }

@@ -14,6 +14,9 @@ use crate::text;
 const CEILING_HEAD_CHARS: usize = 2000;
 const CEILING_TAIL_CHARS: usize = 1000;
 
+/// Bytes of an input over `max_input_bytes` that detection reads to tell whether it is a log.
+const LOG_PREFIX_BYTES: usize = 64 * 1024;
+
 /// Detect `input`'s shape and compress it.
 ///
 /// Infallible: anything that cannot be compressed — malformed input, a type with no compressor,
@@ -29,8 +32,20 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
     }
 
     // Bounded time, checked before detection: the Json rule needs a full parse, and a huge
-    // malformed blob must not pay for one before any ceiling applies.
-    if input.len() > policy.max_input_bytes {
+    // malformed blob must not pay for one before any ceiling applies. A log is the exception: a
+    // CI job or a service's output passes 1 MiB easily, and head and tail alone drop the failure
+    // in its middle. Detection on a bounded prefix tells a log, and the log compressor is one
+    // linear pass, so a log up to `max_log_bytes` is compressed whole. Only when logs are
+    // compressed at all: with `log` masked off, the type check below would send it untouched,
+    // and the ceiling has to bound what is sent for every type.
+    let over_ceiling = input.len() > policy.max_input_bytes;
+    // `over_ceiling` first: the prefix check is a detection of its own, wasted on any input
+    // the ceiling doesn't apply to.
+    let log_exception = over_ceiling
+        && input.len() <= policy.max_log_bytes
+        && policy.types.contains(ContentType::Log)
+        && log_prefix(input);
+    if over_ceiling && !log_exception {
         return match text::head_tail(
             input,
             CEILING_HEAD_CHARS,
@@ -48,7 +63,11 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
         };
     }
 
-    let kind = detect(input);
+    let kind = if over_ceiling {
+        ContentType::Log
+    } else {
+        detect(input)
+    };
 
     // The size floor exists because a marker costs about what eliding a small payload saves.
     // JSON is the exception: below the floor it is still rewritten, but only losslessly (no
@@ -71,7 +90,23 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
 
     // Fail-closed: compressors return `None` for "no saving found", which is indistinguishable
     // from "could not parse this". There is no error path out of here.
-    match compressors::dispatch(kind, input, policy) {
+    let out = compressors::dispatch(kind, input, policy);
+
+    // Only a log gets here over the ceiling, and what it sends is bounded too: compressed whole,
+    // a log of several MiB can still be larger than a model's context. This also covers a log
+    // the compressor found no saving in, which would otherwise go whole.
+    let out = if over_ceiling {
+        let kept = out.as_deref().unwrap_or(input);
+        if kept.len() > policy.max_log_output_bytes {
+            head_tail_lines(kept, policy.max_log_output_bytes, policy.recovery_ref).or(out)
+        } else {
+            out
+        }
+    } else {
+        out
+    };
+
+    match out {
         // Never grows — the one length check, which no compressor can skip.
         Some(out) if !out.is_empty() && out.len() < input.len() => {
             if policy.dry_run {
@@ -82,6 +117,55 @@ pub fn compress<'a>(input: &'a str, policy: &Policy<'_>) -> Compressed<'a> {
         }
         _ => Compressed::unchanged(input, kind),
     }
+}
+
+/// Whether `input`'s first [`LOG_PREFIX_BYTES`], cut at a line end, are detected as a log.
+fn log_prefix(input: &str) -> bool {
+    let head = text::take_bytes(input, LOG_PREFIX_BYTES);
+    let head = head.rfind('\n').and_then(|i| head.get(..i)).unwrap_or(head);
+    detect(head) == ContentType::Log
+}
+
+/// `s` cut to at most `budget` bytes plus a marker: a quarter from the head and the rest from the
+/// tail, each cut at a line end where there is one. More goes to the tail because a CI failure
+/// sits at the end of its log. `None` if `s` already fits.
+fn head_tail_lines(s: &str, budget: usize, recovery_ref: Option<&str>) -> Option<String> {
+    if s.len() <= budget {
+        return None;
+    }
+    let head_budget = budget / 4;
+    let head = text::take_bytes(s, head_budget);
+    let head = head
+        .rfind('\n')
+        .and_then(|i| head.get(..=i))
+        .unwrap_or(head);
+
+    let mut tail_start = s.len() - (budget - head_budget);
+    while !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = s.get(tail_start..)?;
+    // Skip the partial line, unless it is the only one.
+    let tail = tail
+        .find('\n')
+        .and_then(|i| tail.get(i + 1..))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(tail);
+    let tail_start = s.len() - tail.len();
+    let middle = s.get(head.len()..tail_start)?;
+    if middle.is_empty() {
+        return None;
+    }
+
+    let sep = if head.is_empty() || head.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    Some(format!(
+        "{head}{sep}{}\n{tail}",
+        marker::elided_chars(middle.chars().count(), recovery_ref),
+    ))
 }
 
 #[cfg(test)]
@@ -260,5 +344,152 @@ mod tests {
         let out = compress(&prose, &enabled());
         assert_eq!(out.content_type(), ContentType::Prose);
         assert!(!out.is_changed());
+    }
+
+    fn service_log(lines: usize) -> String {
+        (0..lines)
+            .map(|i| {
+                if i == lines / 2 {
+                    format!("2026-01-01T00:00:00Z ERROR disk full on node {i}\n")
+                } else {
+                    format!("2026-01-01T00:00:00Z INFO handled request {i} for a client\n")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_log_over_the_ceiling_is_compressed_whole() {
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            ..enabled()
+        };
+        assert!(log.len() > policy.max_input_bytes);
+        let out = compress(&log, &policy);
+        assert_eq!(out.content_type(), ContentType::Log);
+        // The failure in the middle survives, which head and tail alone would drop.
+        assert!(out.text().contains("ERROR disk full on node 20000"));
+        assert!(out.compressed_bytes() < log.len() / 10);
+    }
+
+    #[test]
+    fn a_log_over_the_second_ceiling_gets_head_and_tail() {
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            max_log_bytes: 2 << 20,
+            ..enabled()
+        };
+        assert!(log.len() > policy.max_log_bytes);
+        let out = compress(&log, &policy);
+        assert_eq!(out.content_type(), ContentType::Prose);
+        assert!(!out.text().contains("disk full"));
+    }
+
+    #[test]
+    fn anything_else_over_the_ceiling_still_gets_head_and_tail() {
+        // A huge JSON payload: its prefix is not a log, and it is never parsed whole.
+        let json = format!(r#"{{"items":[{}]}}"#, "1,".repeat(1_000_000));
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            ..enabled()
+        };
+        let out = compress(&json, &policy);
+        assert_eq!(out.content_type(), ContentType::Prose);
+        assert!(out.compressed_bytes() < 16_384);
+    }
+
+    #[test]
+    fn a_log_over_the_ceiling_gets_head_and_tail_when_logs_are_masked_off() {
+        // The ceiling bounds what is sent for every type; a masked-off log must not go whole.
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            types: TypeMask::from_labels("json").unwrap(),
+            ..enabled()
+        };
+        let out = compress(&log, &policy);
+        assert!(out.is_changed());
+        assert_eq!(out.content_type(), ContentType::Prose);
+        assert!(out.compressed_bytes() < 16_384);
+    }
+
+    #[test]
+    fn a_log_over_the_ceiling_sends_at_most_the_output_budget() {
+        let log = service_log(40_000);
+        let uncapped = Policy {
+            max_input_bytes: 1 << 20,
+            max_log_output_bytes: usize::MAX,
+            ..enabled()
+        };
+        let whole = compress(&log, &uncapped);
+        let budget = whole.compressed_bytes() / 2;
+        let policy = Policy {
+            max_log_output_bytes: budget,
+            ..uncapped
+        };
+
+        let out = compress(&log, &policy);
+        assert_eq!(out.content_type(), ContentType::Log);
+        assert!(out.compressed_bytes() <= budget + 128);
+        assert!(contains_marker(out.text()));
+        // Both ends come from the compressed log, not the raw input.
+        let whole_text = whole.text();
+        let text = out.text();
+        let first = text.lines().next().unwrap();
+        let last = text.lines().last().unwrap();
+        assert!(whole_text.starts_with(first));
+        assert!(whole_text.trim_end().ends_with(last));
+    }
+
+    #[test]
+    fn a_log_over_the_ceiling_under_the_output_budget_is_not_cut() {
+        let log = service_log(40_000);
+        let policy = Policy {
+            max_input_bytes: 1 << 20,
+            ..enabled()
+        };
+        let out = compress(&log, &policy);
+        assert!(out.compressed_bytes() <= policy.max_log_output_bytes);
+        assert!(out.text().contains("ERROR disk full on node 20000"));
+    }
+
+    #[test]
+    fn the_output_budget_does_not_apply_under_the_ceiling() {
+        let log = service_log(2_000);
+        let policy = Policy {
+            max_log_output_bytes: 16,
+            ..enabled()
+        };
+        assert!(log.len() < policy.max_input_bytes);
+        let out = compress(&log, &policy);
+        assert!(out.compressed_bytes() > 16);
+        assert!(out.text().contains("ERROR disk full on node 1000"));
+    }
+
+    #[test]
+    fn head_tail_lines_cuts_at_line_ends_within_the_budget() {
+        let s: String = (0..1000).map(|i| format!("line {i:04}\n")).collect();
+        let out = head_tail_lines(&s, 400, None).unwrap();
+        let (head, rest) = out.split_once('[').unwrap();
+        assert!(head.ends_with('\n') && head.len() <= 100);
+        assert!(head.starts_with("line 0000\n"));
+        assert!(out.ends_with("line 0999\n"));
+        assert!(out.len() <= 400 + 64);
+        // Every kept line is whole.
+        for line in out.lines().filter(|l| !contains_marker(l)) {
+            assert_eq!(line.len(), 9, "{line:?} in {rest:?}");
+        }
+        assert!(head_tail_lines(&s, s.len(), None).is_none());
+    }
+
+    #[test]
+    fn head_tail_lines_never_splits_a_multibyte_character() {
+        let s = "€".repeat(10_000);
+        for budget in [100, 101, 102, 103, 1001] {
+            let out = head_tail_lines(&s, budget, None).unwrap();
+            assert!(out.len() <= budget + 64);
+        }
     }
 }

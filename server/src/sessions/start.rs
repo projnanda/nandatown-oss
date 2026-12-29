@@ -7,20 +7,31 @@
 //!
 //! The start holds the session's turn lease, its `active_turn_id` marked as a start
 //! ([`is_starting`]), and takes the steps a turn takes before it attaches
-//! (`turn::mark_starting`, `turn::provision_sandbox`): `starting`, the sandbox token, the env,
-//! `acquire`. A message that arrives meanwhile waits for the lease rather than being refused as
+//! (`turn::mark_starting`, `turn::provision_sandbox`, `turn::configure_started`): `starting`, the
+//! sandbox token, the env, `acquire`, and the shim's configuration where it takes one over HTTP.
+//! The shim then clones the session's repository and starts the harness before any message. The
+//! start waits for that only briefly (`handshake::START_WAIT`), so a long clone does not hold the
+//! lease against a suspend, a delete or another session's need for room: the shim goes on by
+//! itself, and a first message waits it out.
+//!
+//! A message that arrives while the start runs waits for the lease rather than being refused as
 //! busy (`turn::acquire_lease`). A start that succeeds leaves the row `running`. One that fails
 //! before the sandbox is up leaves it `parked`, and the first message starts the sandbox itself;
 //! one that fails after leaves it `running`, as a turn does, and the first message attaches.
+//! Either way the row keeps why (`last_start_error`), which the session read returns. A
+//! shim that could not be configured fails no start: it is logged, and the first message
+//! configures it.
 //!
 //! A started sandbox nobody uses is suspended by the idle reaper like any other: its idle time
 //! counts from the session's creation, since no turn ran (`SessionStore::release_start`).
 
 use uuid::Uuid;
 
+use super::background::SandboxRestarts;
 use super::model::{SessionRow, SessionRuntimeState, SessionStore};
 use super::turn::{
-    SandboxStart, StartFailure, StartHeartbeat, mark_starting, provision_sandbox, warn_missed_write,
+    SandboxStart, StartFailure, StartHeartbeat, configure_started, mark_starting, not_started_code,
+    provision_sandbox, warn_missed_write,
 };
 use crate::coding::lifecycle::{self, TurnLease};
 use crate::coding::proxy::{AgentTarget, load_agent_target};
@@ -39,6 +50,22 @@ pub fn is_starting(row: &SessionRow) -> bool {
             .as_deref()
             .is_some_and(|id| id.starts_with(START_ID_PREFIX))
 }
+
+/// The A2A task id of the turn running in the session now, which `tasks/resubscribe` and
+/// `tasks/cancel` take: `None` when nothing holds the lease, the lease has lapsed, or a start or a
+/// background phase (`sessions::background`) holds it.
+pub fn running_turn_id(row: &SessionRow) -> Option<&str> {
+    let lease_live = row
+        .lease_expires_at
+        .is_some_and(|expires| expires > chrono::Utc::now());
+    let id = row.active_turn_id.as_deref()?;
+    let a_turn = !id.starts_with(START_ID_PREFIX) && !super::background::is_background_turn_id(id);
+    (row.turn_owner.is_some() && lease_live && a_turn).then_some(id)
+}
+
+/// A start brings up the sandbox of a session just opened, or of one parked, whose processes (and
+/// any subagent among them) are stopped: nothing of its can be at work to hold a restart off.
+const START_RESTARTS: SandboxRestarts = SandboxRestarts::Allowed;
 
 /// How often [`wait_out`] reads the row again.
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -122,6 +149,8 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
         flow_id: &flow_id,
         lease: &lease,
         lease_lost: &lease_lost,
+        outlet: None,
+        restarts: START_RESTARTS,
     };
     if let Err(failure) = mark_starting(&start).await {
         drop(beat);
@@ -138,12 +167,27 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
             flow_id: &flow_id,
             lease: &lease,
             lease_lost: &lease_lost,
+            outlet: None,
+            restarts: START_RESTARTS,
         };
-        let outcome = provision_sandbox(&start).await.map(drop);
+        let outcome = bring_up(&start).await;
         drop(beat);
         finish(&state, &lease, outcome).await;
     });
     true
+}
+
+/// Set the sandbox up and configure its shim, whose clone may outlast this. A shim that could not be configured leaves the start
+/// as good as done, since the sandbox is up: the session's first message configures it.
+async fn bring_up(start: &SandboxStart<'_>) -> Result<(), StartFailure> {
+    let provisioned = provision_sandbox(start).await?;
+    if let Err(e) = configure_started(start, provisioned).await {
+        tracing::warn!(
+            session_id = %start.session.session_id, error = %e,
+            "could not configure the started sandbox's shim; the session's first message does"
+        );
+    }
+    Ok(())
 }
 
 /// Leave the row `running` after a start, or as the failure says, then give up the lease (state
@@ -154,8 +198,12 @@ async fn finish(state: &AppState, lease: &TurnLease, outcome: Result<(), StartFa
         Ok(()) => SessionRuntimeState::Running,
         Err(failure) => failure.leave,
     };
+    let error_code = outcome
+        .as_ref()
+        .err()
+        .map(|failure| not_started_code(&failure.error));
     let left = SessionStore::new(state.db.clone())
-        .set_runtime_state_fenced(lease, leave)
+        .finish_start_fenced(lease, leave, error_code)
         .await;
     warn_missed_write("start", session_id, left);
     release(state, lease).await;
@@ -178,10 +226,11 @@ async fn release(state: &AppState, lease: &TurnLease) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn row(turn_owner: Option<&str>, active_turn_id: Option<&str>) -> SessionRow {
+    /// A session row whose lease is as given (its expiry unset).
+    pub(crate) fn row(turn_owner: Option<&str>, active_turn_id: Option<&str>) -> SessionRow {
         SessionRow {
             session_id: "s".into(),
             user_id: Uuid::nil(),
@@ -192,6 +241,7 @@ mod tests {
             volume_ref: None,
             turn_owner: turn_owner.map(Into::into),
             lease_expires_at: None,
+            lease_live: false,
             turn_fence: 1,
             last_turn_at: None,
             active_turn_id: active_turn_id.map(Into::into),
@@ -204,6 +254,9 @@ mod tests {
             available_modes: None,
             ask_posture: false,
             sandbox_posture: None,
+            available_commands: None,
+            last_turn_state: None,
+            last_start_error: None,
             created_at: chrono::Utc::now(),
         }
     }
@@ -214,5 +267,29 @@ mod tests {
         assert!(!is_starting(&row(Some("replica"), Some("task-1"))));
         assert!(!is_starting(&row(None, Some("start:abc"))));
         assert!(!is_starting(&row(Some("replica"), None)));
+    }
+
+    fn leased(turn_owner: Option<&str>, active_turn_id: Option<&str>, secs: i64) -> SessionRow {
+        SessionRow {
+            lease_expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(secs)),
+            lease_live: secs > 0,
+            ..row(turn_owner, active_turn_id)
+        }
+    }
+
+    #[test]
+    fn only_a_turn_holding_a_live_lease_is_the_running_turn() {
+        let turn = leased(Some("replica"), Some("task-1"), 30);
+        assert_eq!(running_turn_id(&turn), Some("task-1"));
+        assert_eq!(
+            running_turn_id(&leased(Some("replica"), Some("start:abc"), 30)),
+            None
+        );
+        assert_eq!(
+            running_turn_id(&leased(Some("replica"), Some("task-1"), -1)),
+            None
+        );
+        assert_eq!(running_turn_id(&leased(None, Some("task-1"), 30)), None);
+        assert_eq!(running_turn_id(&row(Some("replica"), Some("task-1"))), None);
     }
 }

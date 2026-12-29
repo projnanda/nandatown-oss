@@ -29,8 +29,9 @@ export const useNewSessionModes = (agentId: string) =>
 const sessionPath = (sessionId: string, tail: string) =>
   `/api/sessions/${encodeURIComponent(sessionId)}/${tail}`
 
-export const useSessionModes = (sessionId: string) =>
+export const useSessionModes = (sessionId: string, enabled = true) =>
   useQuery({
+    enabled,
     queryKey: sessionModeKeys.modes(sessionId),
     queryFn: ({ signal }) =>
       apiData<SessionModes>(sessionPath(sessionId, 'modes'), {
@@ -40,7 +41,8 @@ export const useSessionModes = (sessionId: string) =>
   })
 
 /**
- * `mode` is `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`. `onFailed` is a hook-level callback, so a pick that
+ * `mode` is `agent:<id>`, one of the session's harness's modes (the server also takes a level name, which the picker
+ * never sends: a bare name is read as a level first). `onFailed` is a hook-level callback, so a pick that
  * fails after the picker unmounted (the user moved on mid-save) is still reported: it did not apply.
  */
 export function useSetSessionMode(sessionId: string, onFailed?: (error: Error) => void) {

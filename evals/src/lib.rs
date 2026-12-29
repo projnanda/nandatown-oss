@@ -13,6 +13,7 @@ pub mod grade;
 pub mod harvest;
 pub mod images;
 pub mod instance;
+pub mod lang;
 pub mod layout;
 pub mod link;
 pub mod opencode;
@@ -24,6 +25,7 @@ pub mod rust_tests;
 pub mod screen;
 pub mod session;
 pub mod spec;
+pub mod tamper;
 pub mod testlog;
 pub mod work_type;
 

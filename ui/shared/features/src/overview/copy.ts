@@ -200,6 +200,11 @@ export const copy = {
         to: '/chat',
       },
       {
+        text: 'A coding session runs a coding agent in a sandbox of its own: describe a task, paste a repository link, and it works on your code.',
+        link: 'Start a coding session',
+        to: '/code',
+      },
+      {
         text: 'Workflows chain agents into one repeatable run, and pause for your approval when a step needs it.',
         link: 'Open Workflows',
         to: '/workflows',
@@ -245,6 +250,22 @@ export const copy = {
     link: 'Chat',
     what: 'recent chats',
     none: 'No chats yet.',
+  },
+  /** "Run a coding agent" (`components/RunCodingAgent.tsx`): a way into Code, shown while it lists a harness. */
+  code: {
+    title: 'Run a coding agent',
+    link: 'Coding sessions',
+    line: 'A harness works on your repository in a sandbox of its own, with your models and tools.',
+    /** One button per harness, named for it ("Codex"). */
+    harnesses: 'Harnesses',
+    /** Over the caller's loaded sessions: "1 session running · 3 sleeping"; null when none is either. */
+    counts: (running: number, sleeping: number): string | null => {
+      const noun = (n: number) => (n === 1 ? 'session' : 'sessions')
+      if (running && sleeping) return `${running} ${noun(running)} running · ${sleeping} sleeping`
+      if (running) return `${running} ${noun(running)} running`
+      if (sleeping) return `${sleeping} ${noun(sleeping)} sleeping`
+      return null
+    },
   },
   needs: {
     title: 'Needs your attention',

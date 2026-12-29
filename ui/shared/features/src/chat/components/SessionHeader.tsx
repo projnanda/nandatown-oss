@@ -1,9 +1,15 @@
-/** An open chat's header (§7.3, §6.10): identity, title (inline rename), totals, View session and the ⋯ menu. */
+/**
+ * An open chat's header (§7.3, §6.10): identity, title (inline rename), totals, View session and the ⋯ menu; a coding
+ * session's state and repository, and Suspend while it runs. View session is in the ⋯ menu, and also in the bar from
+ * 560 px of it; Suspend is in the bar on a wide one and in the menu otherwise. In Code's workspace the breadcrumb starts at Code (the page's nav item) and the
+ * workspace brings its own Previous/Next.
+ */
 import { Link, useNavigate } from '@tanstack/react-router'
-import { Activity, MoreHorizontal } from 'lucide-react'
+import { Activity, FolderGit2, Loader2, Moon, MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { PrevNext, type StepVia } from '@nasiko/ui/composites/prev-next'
+import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import {
   DropdownMenu,
@@ -15,13 +21,17 @@ import {
 } from '@nasiko/ui/primitives/dropdown-menu'
 import { Input } from '@nasiko/ui/primitives/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/tooltip'
+import { cn } from '@nasiko/ui/lib/utils'
 import { ApiError } from '@nasiko/data-access/client'
 import { siblingsAround } from '@nasiko/app-core/siblings'
 import { useRenameChat } from '../api'
 import { copy } from '../copy'
+import { agentCopy } from '../coding/agentCopy'
 import { announce } from '../announce'
 import { fmtCostPerOp, fmtTokens } from '@nasiko/ui/lib/format'
 import { useRailOrder } from '../railOrder'
+import { repoLink, SESSION_STATE_BADGE, sessionStateLabel } from '../coding/session'
+import type { RuntimeState } from '../coding/types'
 import { chatTotals } from '../format'
 import type { ChatIdentity } from '../identity'
 import type { ChatMessage, ChatSessionRow } from '../types'
@@ -44,6 +54,8 @@ export function SessionHeader({
   onExport,
   deleteBlocked,
   onDelete,
+  coding,
+  code,
 }: {
   sessionId: string
   row: ChatSessionRow | undefined
@@ -60,30 +72,62 @@ export function SessionHeader({
   // quirk: §10.6 — delete fails on any request row (FK without cascade), so it is disabled up front.
   deleteBlocked: boolean
   onDelete(): void
+  /**
+   * A coding session's chat: its sandbox's state (none while unknown), the repository it cloned, if any, and Suspend
+   * (offered while it runs; `suspending` while one is under way).
+   */
+  coding?: {
+    state: RuntimeState | null
+    repo: string | null
+    onSuspend?(): void
+    suspending?: boolean
+    /** Subagents still work after a turn's answer (its background phase runs): a chip beside the state says so. */
+    agentsWorking?: boolean
+  }
+  /**
+   * Shown in Code's workspace (`ViewProps.code`): its Previous/Next replaces the chat rail's, and its side panel's
+   * button ends the actions.
+   */
+  code?: { stepper: ReactNode; panelButton?: ReactNode }
 }) {
   const [editing, setEditing] = useState(false)
   /** Set while Rename is chosen from the menu, so the closing menu doesn't pull focus off the input. */
   const renaming = useRef(false)
+  const suspendButton = useRef<HTMLButtonElement>(null)
+  /** Whether the bar showed its Suspend button when the menu opened: the menu offers it otherwise, so it is there once. */
+  const [suspendInBar, setSuspendInBar] = useState(false)
+  // The menu's totals row is drawn only when there is something to total.
+  const totals = replies.length ? chatTotals(replies) : null
+  const hasTotals = !!totals && (!!totals.tokens || totals.cost !== null)
   return (
     // The app's top bar holds the chat's header: identity and title on the left, its actions, then Previous/Next.
     <TopBar
       pinActions
+      collapseRoot={!!coding}
+      // In Code's workspace the page's own nav item (Code) starts the breadcrumb.
       root={
-        <Link to="/chat" search={{}}>
-          {copy.chatsNav}
-        </Link>
+        code ? undefined : (
+          <Link to="/chat" search={{}}>
+            {copy.chatsNav}
+          </Link>
+        )
       }
       trail={[
         <div key="chat" className="flex min-w-0 items-center gap-2">
           {railButton}
-          {identity ? <IdentityIcon kind={identity.kind} name={identity.name} size={20} /> : null}
+          {identity ? (
+            // A narrow bar keeps a coding session's room for its title and state.
+            <span className={coding ? 'hidden @min-[480px]:contents' : 'contents'}>
+              <IdentityIcon kind={identity.kind} name={identity.name} size={20} />
+            </span>
+          ) : null}
           {editing && row ? (
             <RenameTitle sessionId={sessionId} title={row.title} onDone={() => setEditing(false)} />
           ) : (
             <Button
               type="button"
               variant="ghost"
-              className="h-auto min-w-0 shrink justify-start px-0 py-0 text-left text-sm font-medium hover:bg-transparent hover:underline dark:hover:bg-transparent pointer-coarse:min-h-11"
+              className="h-auto min-w-16 shrink-[999] justify-start px-0 py-0 text-left text-sm font-medium hover:bg-transparent hover:underline dark:hover:bg-transparent pointer-coarse:min-h-11"
               title={copy.rename}
               onClick={() => row && !readOnly && setEditing(true)}
             >
@@ -96,10 +140,33 @@ export function SessionHeader({
           {identity ? (
             <IdentityChip identity={identity} className="hidden @min-[480px]:inline-flex" />
           ) : null}
+          {coding ? (
+            <CodingFacts
+              state={coding.state}
+              repo={coding.repo}
+              agentsWorking={!!coding.agentsWorking}
+            />
+          ) : null}
         </div>,
       ]}
       actions={
         <>
+          {/* A coding session's sandbox can be put to sleep while it runs (HARNESS_SESSIONS.md §4). The button shows only
+              where the bar has room for it beside the title, state and repository. */}
+          {coding?.onSuspend && coding.state === 'running' ? (
+            <Button
+              ref={suspendButton}
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="hidden @min-[1100px]:inline-flex pointer-coarse:min-h-11"
+              disabled={coding.suspending}
+              onClick={coding.onSuspend}
+            >
+              <Moon aria-hidden />
+              {copy.sessionActions.suspend}
+            </Button>
+          ) : null}
           <Link
             to="/sessions/$sessionId"
             params={{ sessionId }}
@@ -113,7 +180,12 @@ export function SessionHeader({
             <Activity aria-hidden />
             {copy.viewSession}
           </Link>
-          <DropdownMenu>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              // The menu is a portal, outside the bar's container query: ask the button itself.
+              if (open) setSuspendInBar(!!suspendButton.current?.getClientRects().length)
+            }}
+          >
             <DropdownMenuTrigger
               render={
                 <Button
@@ -138,7 +210,7 @@ export function SessionHeader({
               }}
             >
               {/* The totals live here, not in the bar: each reply shows its own (one cost readout per place). */}
-              {replies.length ? (
+              {hasTotals ? (
                 <>
                   <DropdownMenuLabel className="font-normal">
                     <HeaderTotals replies={replies} partial={partial} stacked />
@@ -147,11 +219,20 @@ export function SessionHeader({
                 </>
               ) : null}
               <DropdownMenuItem
-                className="@min-[560px]:hidden pointer-coarse:min-h-11"
+                className="pointer-coarse:min-h-11"
                 render={<Link to="/sessions/$sessionId" params={{ sessionId }} search={{}} />}
               >
                 {copy.viewSession}
               </DropdownMenuItem>
+              {coding?.onSuspend && coding.state === 'running' && !suspendInBar ? (
+                <DropdownMenuItem
+                  className="pointer-coarse:min-h-11"
+                  disabled={coding.suspending}
+                  onClick={coding.onSuspend}
+                >
+                  {copy.sessionActions.suspend}
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuItem
                 className="pointer-coarse:min-h-11"
                 disabled={!row || readOnly}
@@ -185,10 +266,74 @@ export function SessionHeader({
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+          {code?.panelButton}
         </>
       }
-      stepper={<ChatSiblings sessionId={sessionId} />}
+      stepper={code ? code.stepper : <ChatSiblings sessionId={sessionId} />}
     />
+  )
+}
+
+/**
+ * A coding session's state badge and its repository (HARNESS_SESSIONS.md §2, §4), beside the identity: the coding
+ * session's own pieces of the chat header.
+ */
+function CodingFacts({
+  state,
+  repo,
+  agentsWorking,
+}: {
+  state: RuntimeState | null
+  repo: string | null
+  agentsWorking: boolean
+}) {
+  const link = repo ? repoLink(repo) : null
+  const repoClass =
+    'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 font-mono text-xs @min-[960px]:inline-flex'
+  const repoBody = link ? (
+    <>
+      <FolderGit2 aria-hidden className="size-3.5 shrink-0" />
+      <span className="sr-only">{copy.sessionRepo} </span>
+      <span className="truncate">{link.label}</span>
+    </>
+  ) : null
+  return (
+    <>
+      {state ? (
+        // Shrinks only when the title is at its minimum and the longest state still doesn't fit.
+        <Badge
+          variant={SESSION_STATE_BADGE[state]}
+          className="min-w-0 shrink justify-start"
+          data-testid="session-state"
+        >
+          {sessionStateLabel(state)}
+        </Badge>
+      ) : null}
+      {agentsWorking ? (
+        <Badge variant="info" data-testid="agents-working">
+          <Loader2 aria-hidden className="animate-spin motion-reduce:animate-none" />
+          <span className="sr-only @min-[480px]:not-sr-only">{agentCopy.agentMap.working}</span>
+        </Badge>
+      ) : null}
+      {link?.href ? (
+        <a
+          href={link.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={repo ?? undefined}
+          className={cn(
+            repoClass,
+            'rounded-sm text-muted-foreground underline-offset-4 outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background pointer-coarse:min-h-11',
+          )}
+        >
+          {repoBody}
+        </a>
+      ) : link ? (
+        <span className={cn(repoClass, 'text-muted-foreground')} title={repo ?? undefined}>
+          {repoBody}
+        </span>
+      ) : null}
+    </>
   )
 }
 

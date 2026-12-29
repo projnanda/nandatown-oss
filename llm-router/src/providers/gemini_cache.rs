@@ -64,6 +64,16 @@ impl CachePlan {
             ttl: if long { LONG_TTL } else { DEFAULT_TTL },
         }
     }
+
+    /// Automatic fallback plan when the caller sent no `cache_control` markers:
+    /// cache `systemInstruction`, `tools`, and `toolConfig` (`prefix_len = 0`) for the default TTL
+    /// so every turn (and sibling workers sharing the same prompt/tools) hits the same cache.
+    pub fn system_and_tools() -> Self {
+        Self {
+            prefix_len: 0,
+            ttl: DEFAULT_TTL,
+        }
+    }
 }
 
 /// A request body that names a cached prefix, and how to stop using that cache.
@@ -219,6 +229,7 @@ async fn create(
             status: status.as_u16(),
             message: resp.text().await.unwrap_or_default(),
             retryable: false,
+            headers: Default::default(),
         });
     }
     let created: Value = resp

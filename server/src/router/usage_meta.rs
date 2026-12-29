@@ -302,6 +302,36 @@ pub async fn insert_turn_error(db: &PgPool, session_id: &str, message: &str, tra
     }
 }
 
+/// The routed reply row's `metadata`: the refusal tag and the saved `run_dynamic_workflow` lanes,
+/// and the built-in tool calls (name, success, duration only), or `None` when it has none.
+pub fn reply_metadata(
+    is_refusal: bool,
+    lanes: &[serde_json::Value],
+    tools: &[serde_json::Value],
+) -> Option<serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    if is_refusal {
+        m.insert(
+            nasiko_orchestrator::session_history::REFUSAL_METADATA_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if !lanes.is_empty() {
+        m.insert(
+            super::delegate_tool::SAVED_LANES_KEY.to_string(),
+            serde_json::Value::Array(lanes.to_vec()),
+        );
+    }
+    if !tools.is_empty() {
+        m.insert(
+            super::delegate_tool::SAVED_TOOLS_KEY.to_string(),
+            serde_json::Value::Array(tools.to_vec()),
+        );
+    }
+    (!m.is_empty()).then_some(serde_json::Value::Object(m))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_assistant_message(
     db: &PgPool,
     session_id: &str,
@@ -309,6 +339,8 @@ pub async fn insert_assistant_message(
     summary: &UsageSummary,
     trace_id: &str,
     is_refusal: bool,
+    lanes: &[serde_json::Value],
+    tools: &[serde_json::Value],
 ) {
     let (input, output, cost, estimated) = if summary.has_tokens() {
         (
@@ -347,14 +379,7 @@ pub async fn insert_assistant_message(
     // Built from the reader's own constant rather than spelled again here: the
     // filter that consumes this tag lives in another crate, and a mismatch
     // between the two spellings fails silently.
-    .bind(is_refusal.then(|| {
-        let mut m = serde_json::Map::new();
-        m.insert(
-            nasiko_orchestrator::session_history::REFUSAL_METADATA_KEY.to_string(),
-            serde_json::Value::Bool(true),
-        );
-        serde_json::Value::Object(m)
-    }))
+    .bind(reply_metadata(is_refusal, lanes, tools))
     .bind(cache_read)
     .bind(cache_creation)
     .execute(db)
@@ -367,6 +392,14 @@ pub async fn insert_assistant_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_tool_reply_metadata_keeps_saved_tools() {
+        assert!(reply_metadata(false, &[], &[]).is_none());
+        let t = serde_json::json!({"name": "dashboard_list", "success": true, "duration_ms": 5});
+        let m = reply_metadata(false, &[], std::slice::from_ref(&t)).unwrap();
+        assert_eq!(m["builtin_tools"], serde_json::json!([t]));
+    }
 
     fn summary(input: u64, cache_read: u64, cache_creation: u64, output: u64) -> UsageSummary {
         UsageSummary {

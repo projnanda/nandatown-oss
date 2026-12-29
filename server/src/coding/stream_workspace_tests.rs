@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     SessionUpdate, ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
@@ -134,6 +134,7 @@ fn ids(files: Option<Arc<dyn SessionFiles>>) -> StreamIds {
         context_id: "c1".into(),
         agent: "claude-code".into(),
         files,
+        roots: Default::default(),
         approvals: None,
         mcp: None,
     }
@@ -174,7 +175,7 @@ fn finished_edit(id: &str, path: &str) -> Vec<CodingTurnEvent> {
 }
 
 pub(super) fn text(chunk: &str) -> CodingTurnEvent {
-    use agent_client_protocol::schema::v1::ContentChunk;
+    use agent_client_protocol::v1::schema::ContentChunk;
     update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
         chunk.into(),
     )))

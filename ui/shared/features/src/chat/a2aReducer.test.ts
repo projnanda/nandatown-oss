@@ -118,7 +118,7 @@ describe('classifyFrame shapes', () => {
   it('ignores a malformed hitl part', () => {
     expect(
       classifyFrame(status('TASK_STATE_WORKING', [dataPart({ type: 'hitl', kind: 'nope' })])),
-    ).toEqual([{ type: 'status', state: 'working', text: '' }])
+    ).toEqual([{ type: 'status', state: 'working', text: '', taskId: 'task-5eed' }])
   })
 
   it('ignores unknown shapes', () => {
@@ -226,6 +226,25 @@ describe('scenarios', () => {
       cache_read_tokens: 1536,
       cache_creation_tokens: 0,
     })
+  })
+
+  it('a subagent’s question still open as a turn that named a background phase ends is no pause of the turn', () => {
+    const ended = { ...emptyTurn(), taskState: 'completed' as const }
+    const ask = (question: Record<string, unknown>) => ({
+      id: 'h1',
+      kind: 'tool_approval' as const,
+      question: { kind: 'acp_tool_permission', ...question },
+    })
+    const writer = { subagent: { id: 'w', title: 'Write the migration' } }
+    // Carried into the phase: the turn is over.
+    expect(
+      outcomeOf({ ...ended, request: ask(writer), backgroundTaskId: 'bg-1' }, false).kind,
+    ).not.toBe('paused')
+    // The turn's own question pauses it, phase or not; a subagent's pauses it when no phase follows.
+    expect(outcomeOf({ ...ended, request: ask({}), backgroundTaskId: 'bg-1' }, false).kind).toBe(
+      'paused',
+    )
+    expect(outcomeOf({ ...ended, request: ask(writer) }, false).kind).toBe('paused')
   })
 
   it('never mutates its input', () => {

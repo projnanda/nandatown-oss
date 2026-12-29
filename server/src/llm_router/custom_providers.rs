@@ -17,9 +17,9 @@
 //! - `GET    /api/custom-providers/{id}/models`— discovered models for the provider.
 //! - `POST   /api/custom-providers`            — register. Any authenticated user.
 //! - `POST   /api/custom-providers/test`       — probe an endpoint without storing. Any authenticated user.
-//! - `PATCH  /api/custom-providers/{id}`       — update (its creator or a superuser).
-//! - `DELETE /api/custom-providers/{id}`       — soft delete, blocked if referenced (creator or superuser).
-//! - `POST   /api/custom-providers/{id}/sync`  — refresh the model list now (creator or superuser).
+//! - `PATCH  /api/custom-providers/{id}`       — update (creator or a workspace manager).
+//! - `DELETE /api/custom-providers/{id}`       — soft delete, blocked if referenced (creator or a workspace manager).
+//! - `POST   /api/custom-providers/{id}/sync`  — refresh the model list now (creator or a workspace manager).
 //!
 //! Only a superuser may point a provider at a private address: the server calls the
 //! endpoint itself (probe, sync, every dispatch) and returns what it answers, so a
@@ -38,7 +38,7 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -52,7 +52,9 @@ use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::activity;
 use crate::auth::Claims;
+use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
@@ -76,6 +78,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/custom-providers/{id}/models", get(list_models))
         .route("/custom-providers/{id}/sync", post(sync_now))
+        .route("/custom-providers/{id}/key", post(replace_key_from_device))
 }
 
 /// A provider row as returned to clients — never carries the api key.
@@ -96,14 +99,40 @@ pub(crate) struct ProviderView {
     pub last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,
+    /// Latest pricing sync (Portkey price book → `model_pricing`), the counterpart of
+    /// `last_sync_*` for the model catalog. Status is `ok` or `failed`; a sync that found
+    /// no prices to change is still `ok`. All null until a sync has recorded an outcome.
+    pub last_pricing_sync_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_pricing_sync_status: Option<String>,
+    pub last_pricing_sync_error: Option<String>,
+    /// When a price book was last applied and how many models it priced. Unlike the
+    /// fields above they survive a later failure: they describe the last good sync.
+    pub last_pricing_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_pricing_success_models: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Who registered it: they and superusers may change it.
+    /// Who registered it.
     pub created_by: Uuid,
+    /// Who registered it, by username; only in `?scope=managed`.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// The caller may rename, sync, rekey and delete it.
+    pub can_manage: bool,
 }
 
 const VIEW_COLS: &str = "id, label, display_name, base_url, kind, api_version, default_model, \
      catalog_sync_enabled, (encrypted_api_key <> '') AS api_key_set, \
-     last_sync_at, last_sync_status, last_sync_error, created_at, created_by";
+     last_sync_at, last_sync_status, last_sync_error, \
+     last_pricing_sync_at, last_pricing_sync_status, last_pricing_sync_error, \
+     last_pricing_success_at, last_pricing_success_models, created_at, created_by";
+
+/// `can_manage` for the caller: `$1` the caller, `$2` superuser, `$3` workspace manager.
+fn can_manage_sql() -> String {
+    format!(
+        "(created_by = $1 OR $2 OR ($3 AND {})) AS can_manage",
+        nasiko_llm_router::resolver::PUBLIC_ONLY_SQL
+    )
+}
 
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct CreateRequest {
@@ -151,6 +180,28 @@ pub(crate) struct UpdateRequest {
     pub catalog_sync_enabled: Option<bool>,
 }
 
+/// Refuse an update that supplies a field but leaves it blank. Omitting a field keeps its
+/// stored value; a blank one would store an empty name, URL, key or default model, which
+/// `create` refuses and which leaves the provider unreachable. `base_url` is the normalized
+/// value, so a URL that normalizes to nothing counts as blank.
+fn validate_update(body: &UpdateRequest, base_url: Option<&str>) -> Result<(), String> {
+    let supplied = [
+        ("display_name", body.display_name.as_deref()),
+        ("base_url", base_url),
+        ("api_key", body.api_key.as_deref()),
+        ("default_model", body.default_model.as_deref()),
+    ];
+    match supplied
+        .into_iter()
+        .find(|(_, value)| value.is_some_and(|v| v.trim().is_empty()))
+    {
+        Some((field, _)) => Err(format!(
+            "{field} cannot be blank; omit it to keep the current value"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, msg.into()).into_response()
 }
@@ -184,31 +235,58 @@ async fn check_endpoint(claims: &Claims, base_url: &str) -> Result<(), Response>
         })
 }
 
-/// The provider's `(label, kind)` when the caller may change it: its creator or a
-/// superuser. Anyone else gets a 403, because every config that names the provider
-/// shares it, so an edit would send their calls, and the stored key, to a new URL.
-async fn managed(
-    state: &AppState,
-    claims: &Claims,
-    id: Uuid,
-) -> Result<(String, String), Response> {
-    let row: Option<(String, String, Uuid)> = sqlx::query_as(
-        "SELECT label, kind, created_by FROM custom_providers WHERE id = $1 AND deleted_at IS NULL",
-    )
+/// A provider the caller may change.
+struct Managed {
+    label: String,
+    kind: String,
+    base_url: String,
+    created_by: Uuid,
+}
+
+/// The provider when the caller may change it: its creator, a superuser, or a workspace
+/// manager on a provider no superuser created. Anyone else gets a 403, because every config
+/// that names the provider shares it, so an edit would send their calls, and the stored
+/// key, to a new URL.
+async fn managed(state: &AppState, claims: &Claims, id: Uuid) -> Result<Managed, Response> {
+    let row: Option<(String, String, String, Uuid, bool)> = sqlx::query_as(&format!(
+        "SELECT label, kind, base_url, created_by, NOT {} \
+           FROM custom_providers WHERE id = $1 AND deleted_at IS NULL",
+        nasiko_llm_router::resolver::PUBLIC_ONLY_SQL
+    ))
     .bind(id)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| internal("provider lookup", e))?;
-    let Some((label, kind, created_by)) = row else {
+    let Some((label, kind, base_url, created_by, by_superuser)) = row else {
         return Err(err(StatusCode::NOT_FOUND, "no such custom provider"));
     };
-    if !claims.is_superuser && claims.user_uuid().ok() != Some(created_by) {
+    let allowed = claims.is_superuser
+        || claims.user_uuid().ok() == Some(created_by)
+        || (!by_superuser && crate::acl::manages_all(state, claims).await);
+    if !allowed {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "only the provider's creator or a superuser can change it",
+            "only the provider's creator or a workspace admin can change it",
         ));
     }
-    Ok((label, kind))
+    Ok(Managed {
+        label,
+        kind,
+        base_url,
+        created_by,
+    })
+}
+
+async fn audit(state: &AppState, claims: &Claims, id: Uuid, owner: Uuid, action: &'static str) {
+    crate::acl::audit_change(
+        state,
+        claims,
+        crate::resource_audit::ResourceKind::CustomProvider,
+        id,
+        Some(owner),
+        action,
+    )
+    .await;
 }
 
 /// Auto-generate an internal label (slug) from a display name. The label is the
@@ -390,16 +468,8 @@ async fn fetch_model_list(
                     .collect()
             })
             .unwrap_or_default(),
-        // OpenAI-compatible / Azure: {"data": [{"id": …}]}
-        _ => body
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        // OpenAI-compatible / Azure: {"data": [{"id": …}]} (or a bare array)
+        _ => nasiko_llm_router::routing::catalog::model_ids(&body),
     }
 }
 
@@ -542,21 +612,56 @@ fn body_snippet(body: &str) -> String {
     body.chars().take(200).collect()
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ListQuery {
+    /// `managed`: every provider the caller manages, with its owner (workspace managers only).
+    scope: Option<String>,
+}
+
 /// List the active custom providers the caller may use (keys masked), so the LLM
-/// config screen can populate its provider selector.
-pub(crate) async fn list(State(state): State<AppState>, claims: Claims) -> Response {
+/// config screen can populate its provider selector. `?scope=managed` lists instead every
+/// provider the caller may change; an admin cannot route through a member's provider, so
+/// the default list does not widen.
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    claims: Claims,
+    Query(q): Query<ListQuery>,
+) -> Response {
     let caller = match claims.user_uuid() {
         Ok(u) => u,
         Err((status, msg)) => return err(status, msg),
     };
-    let rows = sqlx::query_as::<_, ProviderView>(&format!(
-        "SELECT {VIEW_COLS} FROM custom_providers WHERE deleted_at IS NULL AND {} \
-         ORDER BY display_name",
-        usable_by(1)
-    ))
-    .bind(caller)
-    .fetch_all(&state.db)
-    .await;
+    let manages = crate::acl::manages_all(&state, &claims).await;
+    let sql = match q.scope.as_deref() {
+        None => format!(
+            "SELECT {VIEW_COLS}, {} FROM custom_providers WHERE deleted_at IS NULL AND {} \
+             ORDER BY display_name",
+            can_manage_sql(),
+            usable_by(1)
+        ),
+        Some("managed") if manages => format!(
+            "SELECT {VIEW_COLS}, {}, \
+                    (SELECT username FROM users o WHERE o.id = custom_providers.created_by) AS owner_name \
+               FROM custom_providers WHERE deleted_at IS NULL \
+                AND (created_by = $1 OR $2 OR {}) \
+              ORDER BY display_name",
+            can_manage_sql(),
+            nasiko_llm_router::resolver::PUBLIC_ONLY_SQL
+        ),
+        Some("managed") => {
+            return err(
+                StatusCode::FORBIDDEN,
+                "only a workspace admin can list every provider",
+            );
+        }
+        Some(other) => return err(StatusCode::BAD_REQUEST, format!("unknown scope '{other}'")),
+    };
+    let rows = sqlx::query_as::<_, ProviderView>(&sql)
+        .bind(caller)
+        .bind(claims.is_superuser)
+        .bind(manages)
+        .fetch_all(&state.db)
+        .await;
     match rows {
         Ok(r) => ApiResponse::ok(json!(r), "Custom providers retrieved").into_response(),
         Err(e) => internal("list", e),
@@ -714,7 +819,7 @@ pub(crate) async fn create(
     .into_response()
 }
 
-/// Update a custom provider (its creator or a superuser). A provided `api_key` rotates the stored
+/// Update a custom provider (whoever may change it, see [`managed`]). A provided `api_key` rotates the stored
 /// credential; the resolver reads the row per request, so a rotation takes effect on
 /// the next call with no restart. `kind` is deliberately not updatable — changing the
 /// dialect repoints every config on this label at a different URL shape, which is a
@@ -727,10 +832,11 @@ pub(crate) async fn update(
 ) -> Response {
     // The dialect is immutable, but normalizing an updated base URL needs it, so read
     // the stored kind first.
-    let kind = match managed(&state, &claims, id).await {
-        Ok((_, kind)) => kind,
+    let provider = match managed(&state, &claims, id).await {
+        Ok(p) => p,
         Err(r) => return r,
     };
+    let (label, kind) = (provider.label.as_str(), provider.kind.as_str());
     // `api_version` is validated against the stored kind: supplying one for a plain
     // OpenAI endpoint is a no-op, and blanking Azure's would violate the DB CHECK.
     let api_version = body
@@ -744,7 +850,7 @@ pub(crate) async fn update(
             format!("api_version cannot be cleared for kind '{KIND_AZURE_OPENAI}'"),
         );
     }
-    let dialect = ProviderDialect::from_kind(&kind, api_version);
+    let dialect = ProviderDialect::from_kind(kind, api_version);
 
     // COALESCE keeps the existing value for any field left null; the key is
     // re-encrypted only when a new one is supplied.
@@ -753,10 +859,36 @@ pub(crate) async fn update(
         .as_deref()
         .map(|k| SecretsCrypto::for_platform_settings().encrypt(k.trim()));
     let base_url = body.base_url.as_deref().map(|b| dialect.normalize_base(b));
+    if let Err(msg) = validate_update(&body, base_url.as_deref()) {
+        return err(StatusCode::BAD_REQUEST, msg);
+    }
+    // The stored key must not follow a new URL someone else chose.
+    if base_url
+        .as_deref()
+        .is_some_and(|url| url != provider.base_url)
+        && body.api_key.is_none()
+        && claims.user_uuid().ok() != Some(provider.created_by)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "send the provider's API key with a new base_url",
+                "code": "api_key_required",
+            })),
+        )
+            .into_response();
+    }
     if let Some(url) = &base_url
         && let Err(r) = check_endpoint(&claims, url).await
     {
         return r;
+    }
+    // The default model answers every request that names none, so it must be a chat model.
+    if let Some(default_model) = body.default_model.as_deref() {
+        let refusals = chat_models::refusals(&state.db, label, &[default_model]).await;
+        if !refusals.is_empty() {
+            return err(StatusCode::BAD_REQUEST, refusals.join("; "));
+        }
     }
     let result = sqlx::query(
         "UPDATE custom_providers SET \
@@ -779,7 +911,17 @@ pub(crate) async fn update(
     .await;
     match result {
         Ok(r) if r.rows_affected() == 0 => err(StatusCode::NOT_FOUND, "no such custom provider"),
-        Ok(_) => ApiResponse::ok(json!({ "id": id }), "Custom provider updated").into_response(),
+        Ok(_) => {
+            audit(
+                &state,
+                &claims,
+                id,
+                provider.created_by,
+                "custom_provider.update",
+            )
+            .await;
+            ApiResponse::ok(json!({ "id": id }), "Custom provider updated").into_response()
+        }
         Err(e) => internal("update", e),
     }
 }
@@ -791,8 +933,10 @@ pub(crate) async fn delete_provider(
     claims: Claims,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let label = match managed(&state, &claims, id).await {
-        Ok((label, _)) => label,
+    let Managed {
+        label, created_by, ..
+    } = match managed(&state, &claims, id).await {
+        Ok(p) => p,
         Err(r) => return r,
     };
 
@@ -832,22 +976,229 @@ pub(crate) async fn delete_provider(
         .bind(&label)
         .execute(&state.db)
         .await;
+    audit(&state, &claims, id, created_by, "custom_provider.delete").await;
     ApiResponse::ok(json!({ "id": id }), "Custom provider deleted").into_response()
 }
 
-/// Refresh one provider's model list on demand (its creator or a superuser).
+/// A new API key from a paired phone, signed by the phone's key (ADR-0002: the phone may
+/// replace a key, never a provider's address, kind or region).
+#[derive(Deserialize)]
+pub(crate) struct DeviceKeyRequest {
+    api_key: String,
+    payload: nasiko_hitl::attest::ProviderKeyPayload,
+    /// Base64 DER ECDSA-SHA256 over `payload`'s canonical bytes.
+    signature: String,
+}
+
+/// Replace a provider's API key from a paired phone (whoever may change it).
+///
+/// Only a device-bound session may call it, and the body must be signed by that device's
+/// registered key over this provider, a digest of this key, this person and this device.
+/// The key is tried against the provider's default model first; one that doesn't work is
+/// refused with the provider's answer and nothing is stored. A working key is stored
+/// encrypted, together with an account notice for the phone's person and the provider's
+/// creator ([`crate::account_notices::ProviderKeyReplaced`]), then the model list is synced,
+/// so the "can't reach" problem clears.
+pub(crate) async fn replace_key_from_device(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DeviceKeyRequest>,
+) -> Response {
+    let Some(device_id) = claims.device_id else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "a key from a phone must come from a paired device; the web app edits the provider",
+        );
+    };
+    let user_id = match claims.user_uuid() {
+        Ok(u) => u,
+        Err((status, msg)) => return err(status, msg),
+    };
+    let api_key = body.api_key.trim();
+    if api_key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "api_key is required");
+    }
+    let label = match managed(&state, &claims, id).await {
+        Ok(p) => p.label,
+        Err(r) => return r,
+    };
+    let device: Option<(Vec<u8>, String, String)> = match sqlx::query_as(
+        "SELECT pubkey_spki, name, platform FROM user_devices \
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(k) => k,
+        Err(e) => return internal("device key lookup", e),
+    };
+    let Some((spki, device_name, platform)) = device else {
+        return err(StatusCode::UNAUTHORIZED, "device revoked");
+    };
+    let skew = chrono::Duration::seconds(state.config.device_signature_skew_secs);
+    if let Err(e) = nasiko_hitl::attest::verify_provider_key(
+        &body.payload,
+        &body.signature,
+        id,
+        api_key,
+        user_id,
+        device_id,
+        &spki,
+        chrono::Utc::now(),
+        skew,
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "signature_rejected", "reason": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    // Try the key before storing it: the address, kind and model are the stored ones.
+    // base_url, kind, api_version, default_model, display_name, created_by
+    type ProviderRow = (String, String, Option<String>, Option<String>, String, Uuid);
+    let row: Option<ProviderRow> = match sqlx::query_as(
+        "SELECT base_url, kind, api_version, default_model, display_name, created_by \
+           FROM custom_providers WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal("provider lookup", e),
+    };
+    let Some((base_url, kind, api_version, default_model, provider_name, provider_owner)) = row
+    else {
+        return err(StatusCode::NOT_FOUND, "no such custom provider");
+    };
+    let dialect = ProviderDialect::from_kind(&kind, api_version.as_deref());
+    let http = if claims.is_superuser {
+        state.http_client.clone()
+    } else {
+        nasiko_llm_router::public_only_client()
+    };
+    let tried = match default_model.as_deref() {
+        Some(model) => probe_chat(&http, &dialect, &base_url, api_key, model).await,
+        // No default model to call: a key that lists none is treated as one that doesn't work.
+        None if fetch_model_list(&http, &dialect, &base_url, api_key)
+            .await
+            .is_empty() =>
+        {
+            Err("the provider listed no models with this key".to_owned())
+        }
+        None => Ok(()),
+    };
+    if let Err(reason) = tried {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "key_rejected", "reason": reason })),
+        )
+            .into_response();
+    }
+
+    // The new key and the notice that tells the person commit together: a key is never
+    // replaced from a phone without its notice.
+    let encrypted = SecretsCrypto::for_platform_settings().encrypt(api_key);
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return internal("replace key: begin", e),
+    };
+    match sqlx::query(
+        "UPDATE custom_providers SET encrypted_api_key = $2 \
+          WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(&encrypted)
+    .execute(&mut *tx)
+    .await
+    {
+        Ok(done) if done.rows_affected() == 1 => {}
+        // Deleted between the probe and now.
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no such custom provider"),
+        Err(e) => return internal("replace key", e),
+    }
+    let replaced = crate::account_notices::ProviderKeyReplaced {
+        user_id,
+        device_id,
+        device_name,
+        platform,
+        provider_id: id,
+        provider_name,
+        provider_owner,
+    };
+    if let Err(e) = state
+        .account_notices
+        .provider_key_replaced(&mut tx, &replaced)
+        .await
+    {
+        return internal("replace key: notice", e);
+    }
+    if let Err(e) = tx.commit().await {
+        return internal("replace key: commit", e);
+    }
+    tracing::info!(
+        provider_id = %id,
+        user_id = %user_id,
+        device_id = %device_id,
+        "custom provider key replaced from a paired device"
+    );
+    // After the commit: the key is in, whatever happens to this record.
+    let entry = activity::Entry {
+        kind: activity::Kind::ProviderKeyReplaced,
+        subject_id: &id.to_string(),
+        subject: &replaced.provider_name,
+    };
+    activity::record(&state.db, &claims, entry).await;
+    audit(
+        &state,
+        &claims,
+        id,
+        provider_owner,
+        "custom_provider.key_replace",
+    )
+    .await;
+    match nasiko_llm_router::routing::catalog::sync_one(&state.db, &state.http_client, &label).await
+    {
+        Ok(n) => ApiResponse::ok(
+            json!({ "discovered_models": n, "key_replaced": true }),
+            "Key replaced",
+        )
+        .into_response(),
+        // The key works (the probe answered); a sync that still fails is reported, the key stays.
+        Err(e) => ApiResponse::ok(
+            json!({ "discovered_models": 0, "key_replaced": true, "sync_error": e.to_string() }),
+            "Key replaced; the model sync failed",
+        )
+        .into_response(),
+    }
+}
+
+/// Refresh one provider's model list on demand (whoever may change it).
 pub(crate) async fn sync_now(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let label = match managed(&state, &claims, id).await {
-        Ok((label, _)) => label,
+    let Managed {
+        label, created_by, ..
+    } = match managed(&state, &claims, id).await {
+        Ok(p) => p,
         Err(r) => return r,
     };
     match nasiko_llm_router::routing::catalog::sync_one(&state.db, &state.http_client, &label).await
     {
         Ok(n) => {
+            audit(&state, &claims, id, created_by, "custom_provider.sync").await;
+            let entry = activity::Entry {
+                kind: activity::Kind::ProviderSynced,
+                subject_id: &id.to_string(),
+                subject: &label,
+            };
+            activity::record(&state.db, &claims, entry).await;
             ApiResponse::ok(json!({ "discovered_models": n }), "Sync complete").into_response()
         }
         Err(e) => internal("sync", e),
@@ -883,6 +1234,114 @@ mod tests {
             Ok(ProviderDialect::BedrockConverse)
         );
         assert!(validate_dialect("bedrock", None).is_err());
+    }
+
+    fn update_request() -> UpdateRequest {
+        UpdateRequest {
+            display_name: None,
+            base_url: None,
+            api_version: None,
+            api_key: None,
+            default_model: None,
+            catalog_sync_enabled: None,
+        }
+    }
+
+    #[test]
+    fn update_validation_refuses_blank_fields_but_not_omitted_ones() {
+        // Nothing supplied keeps every stored value.
+        assert_eq!(validate_update(&update_request(), None), Ok(()));
+        let filled = UpdateRequest {
+            display_name: Some("Together".into()),
+            api_key: Some("sk-new".into()),
+            default_model: Some("meta-llama/Llama-3-8b".into()),
+            ..update_request()
+        };
+        assert_eq!(
+            validate_update(&filled, Some("https://api.together.xyz/v1")),
+            Ok(())
+        );
+
+        let blank_name = UpdateRequest {
+            display_name: Some("   ".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_name, None)
+                .unwrap_err()
+                .starts_with("display_name cannot be blank")
+        );
+        let blank_key = UpdateRequest {
+            api_key: Some("".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_key, None)
+                .unwrap_err()
+                .starts_with("api_key cannot be blank")
+        );
+        let blank_default = UpdateRequest {
+            default_model: Some(" ".into()),
+            ..update_request()
+        };
+        assert!(
+            validate_update(&blank_default, None)
+                .unwrap_err()
+                .starts_with("default_model cannot be blank")
+        );
+        // The URL is judged after normalization: one that normalizes to nothing is blank.
+        assert!(
+            validate_update(&update_request(), Some(""))
+                .unwrap_err()
+                .starts_with("base_url cannot be blank")
+        );
+    }
+
+    /// Serve `body` from `GET /v1/models` behind a bearer check and run the endpoint
+    /// test's model fetch against it, the way an admin's registered base URL ends in `/v1`.
+    async fn fetch_listed_models(body: serde_json::Value) -> Vec<String> {
+        let mut server = mockito::Server::new_async().await;
+        let listing = server
+            .mock("GET", "/v1/models")
+            .match_header("authorization", "Bearer test-key")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let models = fetch_model_list(
+            &reqwest::Client::new(),
+            &ProviderDialect::OpenAi,
+            &format!("{}/v1", server.url()),
+            "test-key",
+        )
+        .await;
+        listing.assert_async().await;
+        models
+    }
+
+    #[tokio::test]
+    async fn model_list_reads_a_bare_array_listing_in_order() {
+        // Together's shape: the model objects as the whole body, with no `data` wrapper.
+        let models = fetch_listed_models(json!([
+            {"id": "deepseek-ai/DeepSeek-V4.1-Flash", "object": "model", "type": "chat"},
+            {"id": "BAAI/bge-base-en-v1.5", "object": "model", "type": "embedding"}
+        ]))
+        .await;
+        assert_eq!(
+            models,
+            vec!["deepseek-ai/DeepSeek-V4.1-Flash", "BAAI/bge-base-en-v1.5"]
+        );
+    }
+
+    #[tokio::test]
+    async fn model_list_still_reads_the_data_envelope() {
+        let models = fetch_listed_models(json!({
+            "object": "list",
+            "data": [{"id": "gpt-5.4", "object": "model"}, {"id": "gpt-5.4-mini", "object": "model"}]
+        }))
+        .await;
+        assert_eq!(models, vec!["gpt-5.4", "gpt-5.4-mini"]);
     }
 
     #[test]
