@@ -1168,6 +1168,7 @@ pub async fn execute_step(
                 &endpoint,
                 a2a_path.as_deref(),
                 &execution_id.to_string(),
+                &step_message_id(execution_id, step.step_index),
                 &user_id.to_string(),
                 &actual_prompt,
                 outbound_prefix,
@@ -2385,6 +2386,12 @@ fn build_traceparent(execution_id: Uuid, step_index: i32) -> (String, String) {
     (traceparent, trace_id)
 }
 
+/// The A2A `messageId` for a step's call, derived like [`build_traceparent`] so a retried step
+/// resends the same id and an agent that detects duplicates by `messageId` can match the retry.
+fn step_message_id(execution_id: Uuid, step_index: i32) -> String {
+    Uuid::new_v5(&execution_id, format!("{step_index}-message").as_bytes()).to_string()
+}
+
 /// Why a call to a step's agent produced no reply.
 #[derive(Debug, PartialEq)]
 enum AgentCallError {
@@ -2442,6 +2449,7 @@ fn message_request(
     streaming: bool,
     texts: &[&str],
     context_id: &str,
+    message_id: &str,
 ) -> serde_json::Value {
     let (method, role) = match (dialect, streaming) {
         (Dialect::Proto, true) => ("SendStreamingMessage", "ROLE_USER"),
@@ -2462,7 +2470,7 @@ fn message_request(
         "method": method,
         "params": {
             "message": {
-                "messageId": uuid::Uuid::new_v4().to_string(),
+                "messageId": message_id,
                 "contextId": context_id,
                 "role": role,
                 "parts": parts
@@ -2491,6 +2499,8 @@ async fn call_agent(
     // The agent's A2A mount from its card (`agents.transport_path`); see `send_to_agent`.
     a2a_path: Option<&str>,
     context_id: &str,
+    // The same on every attempt at the step (`step_message_id`), shared by the fallbacks below.
+    message_id: &str,
     user_id: &str,
     prompt: &str,
     // Organization policy (L0), appended as its own part — never spliced into `prompt`, which is
@@ -2516,14 +2526,14 @@ async fn call_agent(
     let started = Instant::now();
 
     for dialect in [Dialect::Proto, Dialect::JsonRpc] {
-        let request = message_request(dialect, true, &texts, context_id);
+        let request = message_request(dialect, true, &texts, context_id, message_id);
         match stream_call(client, &target, &request, context_id, started).await {
             StreamAttempt::Answered(outcome) => return outcome,
             StreamAttempt::MethodNotFound => continue,
             StreamAttempt::NotStarted => break,
         }
     }
-    let request = message_request(Dialect::Proto, false, &texts, context_id);
+    let request = message_request(Dialect::Proto, false, &texts, context_id, message_id);
     unary_call(client, &target, &request, context_id, started).await
 }
 
@@ -3393,6 +3403,7 @@ mod resume_tests {
             &ForwardTarget::from(server.url()),
             None,
             "ctx-1",
+            "msg-1",
             "user-1",
             "do the thing",
             Some("POLICY"),
@@ -3424,6 +3435,7 @@ mod resume_tests {
             &ForwardTarget::from(server.url()),
             None,
             "ctx-1",
+            "msg-1",
             "user-1",
             "do the thing",
             Some("POLICY"),
@@ -3460,6 +3472,7 @@ mod resume_tests {
             &ForwardTarget::from(server.url()),
             Some("/a2a/jsonrpc"),
             "ctx-1",
+            "msg-1",
             "user-1",
             "do the thing",
             None,
@@ -3497,6 +3510,7 @@ mod resume_tests {
             &ForwardTarget::from(format!("{}/a2a/jsonrpc", server.url())),
             Some("/a2a/jsonrpc"),
             "ctx-1",
+            "msg-1",
             "user-1",
             "do the thing",
             None,
@@ -3532,6 +3546,7 @@ mod resume_tests {
             &ForwardTarget::from(server.url()),
             None,
             "ctx-1",
+            "msg-1",
             "user-1",
             "do the thing",
             None,
@@ -3542,6 +3557,71 @@ mod resume_tests {
 
         mock.assert_async().await;
         assert!(matches!(result, Ok(AgentCallOutcome::Completed(_))));
+    }
+
+    /// Issue #27: the agent acted but its reply was lost (the worker stopped before the success
+    /// write), so the resume calls the same step again. An agent that detects duplicates by
+    /// `messageId` must see one id across both attempts, or it acts twice.
+    #[tokio::test]
+    async fn a_retried_step_resends_the_same_message_id() {
+        let mut server = mockito::Server::new_async().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        let agent = server
+            .mock("POST", "/jsonrpc")
+            .match_request(move |request| {
+                recorder.lock().unwrap().extend(sent_message_id(request));
+                true
+            })
+            .with_status(200)
+            .with_body(completed_agent_response())
+            .expect(2)
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::new();
+        let execution = Uuid::new_v4();
+        for _attempt in 0..2 {
+            let result = call_agent(
+                &client,
+                &ForwardTarget::from(server.url()),
+                None,
+                &execution.to_string(),
+                &step_message_id(execution, 1),
+                "user-1",
+                "do the thing",
+                None,
+                AgentClock::OFF,
+                "00-trace-span-01",
+            )
+            .await;
+            assert!(matches!(result, Ok(AgentCallOutcome::Completed(_))));
+        }
+
+        agent.assert_async().await;
+        let seen = seen.lock().unwrap();
+        let acted = seen.iter().collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(
+            acted, 1,
+            "a deduplicating agent acted {acted} times: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_message_id_is_per_step_and_per_run() {
+        let (run, other_run) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(step_message_id(run, 1), step_message_id(run, 1));
+        assert_ne!(step_message_id(run, 1), step_message_id(run, 2));
+        assert_ne!(step_message_id(run, 1), step_message_id(other_run, 1));
+    }
+
+    fn sent_message_id(request: &mockito::Request) -> Option<String> {
+        let body: serde_json::Value = serde_json::from_slice(request.body().ok()?).ok()?;
+        Some(
+            body.pointer("/params/message/messageId")?
+                .as_str()?
+                .to_string(),
+        )
     }
 
     /// How many message parts a forwarded request carried. `mockito::Matcher::PartialJson` accepts
@@ -3713,6 +3793,7 @@ mod resume_tests {
             &ForwardTarget::from(url),
             None,
             "ctx-1",
+            "msg-1",
             "user-1",
             "do the thing",
             None,
